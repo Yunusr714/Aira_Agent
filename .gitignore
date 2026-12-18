@@ -1,0 +1,46 @@
+# Secrets & local environment
+.env
+.env.*
+!.env.example
+*.keystore
+*.jks
+google-services.json
+local.properties
+Backend/.aira_local_db.json
+*.sqlite
+*.db
+
+# Python / Backend
+Backend/.venv/
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.coverage
+
+# Node / React Native
+Mobile_App/node_modules/
+node_modules/
+npm-debug.log*
+yarn-error.log*
+.metro-health-check*
+
+# Android / Gradle build outputs & large APKs
+Mobile_App/android/.gradle/
+Mobile_App/android/build/
+Mobile_App/android/app/build/
+Mobile_App/android/app/.cxx/
+*.apk
+*.aab
+*.ap_
+*.dex
+.gradle/
+.cxx/
+
+# IDE & OS
+.idea/
+.vscode/
+*.iml
+.DS_Store
+Thumbs.db

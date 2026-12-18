@@ -1,0 +1,1056 @@
+package com.aira.agent
+
+import android.app.KeyguardManager
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.net.Uri
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.delay
+import org.json.JSONArray
+import org.json.JSONObject
+
+data class ExecutionOutcome(
+    val spokenResponse: String,
+    val continueConversation: Boolean,
+)
+
+/**
+ * 100% On-Device Local Agent Loop Runner:
+ *  - Hybrid fast-path for instant device utility replies (time, date, battery, navigation)
+ *  - Local Gemma 3 1B for conversational chat & multi-step UI Tree + Intent execution
+ *  - Rolling 5-task episodic memory on-device (clears after 5 tasks, starts fresh on 6th)
+ *  - Strict permitted-app allowlist across BOTH user and system APKs (Gmail, Camera, etc.)
+ *  - Live AiraChatEvent emissions for Bixby/Skydive-style interactive chat & Confirm/Cancel cards
+ */
+class AgentLoopRunner(
+    private val context: Context,
+    private val onSpeak: (String) -> Unit,
+    private val onStatusUpdate: (state: String, message: String, confirmationPrompt: String?) -> Unit,
+    private val onChatEvent: (type: String, text: String, meta: JSONObject?) -> Unit = { _, _, _ -> },
+) {
+    private val conversationHistory = ArrayDeque<Pair<String, String>>(10)
+    private val localTaskMemory = ArrayDeque<String>(6)
+
+    @Volatile
+    private var pendingConfirmation: CompletableDeferred<Boolean>? = null
+
+    fun resolveConfirmation(approved: Boolean) {
+        pendingConfirmation?.complete(approved)
+        pendingConfirmation = null
+    }
+
+    fun cancelActiveTask() {
+        pendingConfirmation?.cancel()
+        pendingConfirmation = null
+    }
+
+    suspend fun executeCommand(
+        rawCommand: String,
+        asrLatencyMs: Long = 0L,
+        source: String = "voice",
+    ): ExecutionOutcome {
+        val turnStartMs = System.currentTimeMillis()
+        val isChat = (source == "chat")
+        val command = rawCommand.trim()
+        if (command.isEmpty()) {
+            return ExecutionOutcome("", false)
+        }
+
+        fun emitChat(type: String, text: String, meta: JSONObject? = null) {
+            if (isChat) onChatEvent(type, text, meta)
+        }
+
+        fun speakVoice(text: String) {
+            if (!isChat) onSpeak(text)
+        }
+
+        emitChat("user", command)
+        val isLocked = isDeviceLocked()
+
+        // Step 1: Zero-latency local device utility fast-path (time, date, battery, nav, greetings)
+        if (AiraConfigStore.isHybridMode(context)) {
+            val local = LocalIntentEngine.tryHandle(
+                context = context,
+                rawCommand = command,
+                allowLocalAppLaunch = !LocalGemmaEngine.isModelReady(context),
+            )
+            if (local.handled) {
+                if (isLocked && local.launchedPackage.isNotBlank()) {
+                    val lockMsg = "Your phone is locked. Please unlock it first so I can open that app safely."
+                    onStatusUpdate("speaking", lockMsg, null)
+                    emitChat("assistant", lockMsg)
+                    speakVoice(lockMsg)
+                    return ExecutionOutcome(lockMsg, false)
+                }
+                recordTurn(command, local.spokenResponse)
+                recordTaskMemory(command, local.spokenResponse)
+                onStatusUpdate("speaking", local.spokenResponse, null)
+                emitChat("assistant", local.spokenResponse)
+                speakVoice(local.spokenResponse)
+                LatencyTracker.record(
+                    TurnLatencySample(
+                        asrMs = asrLatencyMs,
+                        llmMs = 0L,
+                        ttsFirstAudioMs = System.currentTimeMillis() - turnStartMs,
+                        actionMs = 0L,
+                        totalMs = System.currentTimeMillis() - turnStartMs,
+                        provider = "local_fast_path",
+                        escalated = false,
+                    ),
+                )
+                return ExecutionOutcome(local.spokenResponse, local.continueConversation)
+            }
+        }
+
+        val installedSummary = buildPermittedAppsSnapshot()
+        val allowedSet = AiraConfigStore.getPermittedPackages(context)
+
+        // Step 2: Fast deterministic Gmail / Email Composer & Auto-Send pipeline
+        val emailOutcome = tryHandleEmailTask(
+            command = command,
+            isLocked = isLocked,
+            installedSummary = installedSummary,
+            allowedSet = allowedSet,
+            isChat = isChat,
+            asrLatencyMs = asrLatencyMs,
+            turnStartMs = turnStartMs,
+        )
+        if (emailOutcome != null) {
+            return emailOutcome
+        }
+
+        if (!LocalGemmaEngine.isModelReady(context)) {
+            val msg = "Download Gemma 3 1B Local in Setup to run full AI chat & multi-app automation."
+            onStatusUpdate("error", msg, null)
+            emitChat("error", msg)
+            speakVoice(msg)
+            return ExecutionOutcome(msg, false)
+        }
+
+        // Step 3: General Questions / Conversational Explanations via clean plain-text Gemma Q&A (zero echo)
+        if (isGeneralQuestion(command)) {
+            onStatusUpdate("processing", "Thinking locally...", null)
+            val llmStartMs = System.currentTimeMillis()
+            val answer = LocalGemmaEngine.answerQuestionClean(
+                context = context,
+                question = command,
+                memorySummary = localTaskMemory.joinToString(" | "),
+                chatSummary = formatRecentChat(),
+            )
+            val llmMs = System.currentTimeMillis() - llmStartMs
+            recordTurn(command, answer)
+            recordTaskMemory(command, answer)
+            onStatusUpdate("speaking", answer, null)
+            emitChat("assistant", answer)
+            speakVoice(answer)
+            LatencyTracker.record(
+                TurnLatencySample(
+                    asrMs = asrLatencyMs,
+                    llmMs = llmMs,
+                    ttsFirstAudioMs = System.currentTimeMillis() - turnStartMs,
+                    actionMs = 0L,
+                    totalMs = System.currentTimeMillis() - turnStartMs,
+                    provider = "gemma_qa_clean",
+                    escalated = false,
+                ),
+            )
+            return ExecutionOutcome(answer, true)
+        }
+
+        // Step 4: Deterministic Universal App Launch, Fuzzy Matching & Fast Shortcuts (YouTube, Maps, Camera, Alarm, Any App)
+        var effectiveCommand = command
+        val appSetup = prepareTargetAppContext(
+            command = command,
+            isLocked = isLocked,
+            allowedSet = allowedSet,
+            isChat = isChat,
+            asrLatencyMs = asrLatencyMs,
+            turnStartMs = turnStartMs,
+        )
+        if (appSetup.outcome != null) {
+            return appSetup.outcome
+        }
+        if (appSetup.remainingSubtask.isNotBlank()) {
+            effectiveCommand = appSetup.remainingSubtask
+        }
+
+        val history = JSONArray()
+        val permittedCsv = buildPermittedAppsCsv(installedSummary, effectiveCommand)
+        var userConfirmed = false
+        var stepIdx = 0
+        var lastActionSignature = ""
+        var repeatedCount = 0
+        var totalLlmMs = 0L
+        var totalActionMs = 0L
+
+        while (AiraVoiceService.isRunning && stepIdx < 10) {
+            stepIdx++
+            val a11y = AiraAccessibilityService.instance
+            val tree = a11y?.captureUiTree()
+            val currentPkg = tree?.currentPackage.orEmpty()
+            val nodesJson = tree?.nodesJson ?: JSONArray()
+            val compactTree = tree?.compactInteractiveText?.ifBlank { tree.compactText }.orEmpty()
+
+            onStatusUpdate(
+                "processing",
+                if (stepIdx == 1) "Thinking locally..." else "Inspecting screen...",
+                null,
+            )
+
+            val llmStartMs = System.currentTimeMillis()
+            val decision = LocalGemmaEngine.planLocalStep(
+                context = context,
+                command = effectiveCommand,
+                currentPkg = currentPkg,
+                compactUiTree = compactTree,
+                permittedAppsCsv = permittedCsv,
+                historySummary = history.toString(),
+                memorySummary = localTaskMemory.joinToString(" | "),
+                chatSummary = formatRecentChat(),
+                confirmed = userConfirmed,
+                stepIdx = stepIdx,
+            )
+            totalLlmMs += (System.currentTimeMillis() - llmStartMs)
+
+            val action = decision.action
+            val spoken = decision.spokenResponse
+            val targetId = decision.targetId
+            val textInput = decision.textInput
+            val pkgName = resolveTargetPackage(
+                rawPkg = decision.packageName,
+                action = action,
+                textInput = textInput,
+                command = effectiveCommand,
+                installedSummary = installedSummary,
+                allowedSet = allowedSet,
+            )
+            val direction = decision.direction
+            val submitInput = decision.submit
+            val confirmPrompt = decision.confirmationPrompt.ifBlank { spoken }
+            val continueConvo = decision.continueConversation
+
+            // Strict local app allowlist guard after alias resolution
+            if (action in setOf("open_app", "open_uri") && pkgName.isNotBlank()) {
+                if (allowedSet.isNotEmpty() && pkgName !in allowedSet) {
+                    val denied = "$pkgName is not permitted. Enable it in the Permissions screen."
+                    onStatusUpdate("error", denied, null)
+                    emitChat("error", denied)
+                    speakVoice(denied)
+                    return ExecutionOutcome(denied, false)
+                }
+            }
+
+            // Lock-screen privacy guard
+            if (isLocked && action in setOf("open_app", "open_uri", "tap", "type", "confirm_required")) {
+                val lockMsg = "Your phone is locked. Unlock it first so I can control your apps safely."
+                recordTurn(command, lockMsg)
+                onStatusUpdate("speaking", lockMsg, null)
+                emitChat("assistant", lockMsg)
+                speakVoice(lockMsg)
+                return ExecutionOutcome(lockMsg, false)
+            }
+
+            if (action == "confirm_required") {
+                val prompt = confirmPrompt.ifBlank { "Should I proceed with $command?" }
+                val meta = JSONObject().apply {
+                    put("app", pkgName.ifBlank { currentPkg })
+                    put("action", "confirm_required")
+                    if (textInput.isNotBlank()) put("previewText", textInput)
+                    put("command", command)
+                }
+                emitChat("confirm_card", prompt, meta)
+                onStatusUpdate("awaiting_confirmation", prompt, prompt)
+                speakVoice(prompt)
+
+                val deferred = CompletableDeferred<Boolean>()
+                pendingConfirmation = deferred
+                val approved = try {
+                    deferred.await()
+                } catch (ce: CancellationException) {
+                    pendingConfirmation = null
+                    throw ce
+                }
+                if (!approved) {
+                    val cancelled = "Okay, cancelled."
+                    recordTurn(command, cancelled)
+                    onStatusUpdate("speaking", cancelled, null)
+                    emitChat("assistant", cancelled)
+                    speakVoice(cancelled)
+                    return ExecutionOutcome(cancelled, false)
+                }
+                userConfirmed = true
+                continue
+            }
+
+            if (action == "done") {
+                val finalReply = spoken.ifBlank { "Done." }
+                recordTurn(command, finalReply)
+                recordTaskMemory(command, finalReply)
+                onStatusUpdate("speaking", finalReply, null)
+                emitChat("assistant", finalReply)
+                speakVoice(finalReply)
+                LatencyTracker.record(
+                    TurnLatencySample(
+                        asrMs = asrLatencyMs,
+                        llmMs = totalLlmMs,
+                        ttsFirstAudioMs = System.currentTimeMillis() - turnStartMs,
+                        actionMs = totalActionMs,
+                        totalMs = System.currentTimeMillis() - turnStartMs,
+                        provider = "gemma_local",
+                        escalated = false,
+                    ),
+                )
+                return ExecutionOutcome(finalReply, continueConvo)
+            }
+
+            if (action == "fail") {
+                val reply = spoken.ifBlank { "I could not complete that task." }
+                recordTurn(command, reply)
+                onStatusUpdate("error", reply, null)
+                emitChat("error", reply)
+                speakVoice(reply)
+                return ExecutionOutcome(reply, false)
+            }
+
+            // Guard against infinite identical repeats
+            val beforeScreenSig = computeScreenSignature(currentPkg, nodesJson)
+            val signature = "$beforeScreenSig|$action|$targetId|$textInput|$pkgName"
+            if (signature == lastActionSignature) {
+                repeatedCount++
+                if (repeatedCount >= 3) {
+                    val stuckMsg = "The screen didn't respond to that step. Would you like me to try another action?"
+                    recordTurn(command, stuckMsg)
+                    onStatusUpdate("speaking", stuckMsg, null)
+                    emitChat("assistant", stuckMsg)
+                    speakVoice(stuckMsg)
+                    return ExecutionOutcome(stuckMsg, true)
+                }
+            } else {
+                lastActionSignature = signature
+                repeatedCount = 0
+            }
+
+            if (a11y == null && action in setOf("tap", "type", "scroll", "back", "home")) {
+                val msg = "Please enable AIRA Accessibility Service in Permissions to control apps."
+                onStatusUpdate("error", msg, null)
+                emitChat("error", msg)
+                speakVoice(msg)
+                return ExecutionOutcome(msg, false)
+            }
+
+            val stepLabel = spoken.ifBlank { "Running $action..." }
+            onStatusUpdate("executing", stepLabel, null)
+            emitChat("step", stepLabel, JSONObject().put("action", action))
+
+            val actionStartMs = System.currentTimeMillis()
+            val targetLabel = findNodeLabel(nodesJson, targetId)
+            val alreadyInFg = (action == "open_app" && pkgName.isNotBlank() && pkgName == currentPkg)
+
+            val executed = when (action) {
+                "open_app" -> when {
+                    alreadyInFg -> true
+                    a11y != null -> a11y.launchApp(pkgName)
+                    else -> AppIntentToolbox.launchPermittedApp(context, pkgName)
+                }
+                "open_uri" -> AppIntentToolbox.executeUri(context, textInput, pkgName)
+                "tap" -> targetId != null && (a11y?.tapNode(targetId) ?: false)
+                "type" -> a11y?.typeText(targetId, textInput, submitInput) ?: false
+                "scroll" -> a11y?.scrollScreen(direction) ?: false
+                "back" -> a11y?.navigateBack() ?: false
+                "home" -> a11y?.navigateHome() ?: false
+                else -> false
+            }
+
+            val screenChanged = if (executed && a11y != null) {
+                waitForScreenChange(a11y, beforeScreenSig, action)
+            } else {
+                false
+            }
+            totalActionMs += (System.currentTimeMillis() - actionStartMs)
+
+            val diffTag = if (screenChanged) "screen_changed" else "screen_unchanged"
+            val resultDesc = when {
+                alreadyInFg -> "already_open"
+                executed && targetLabel.isNotBlank() -> "$action '$targetLabel' -> $diffTag"
+                executed -> "$action -> $diffTag"
+                else -> "failed ($action)"
+            }
+
+            history.put(
+                JSONObject().apply {
+                    put("step", stepIdx)
+                    put("action", action)
+                    if (targetId != null) put("target_id", targetId)
+                    if (textInput.isNotBlank()) put("text_input", textInput)
+                    if (pkgName.isNotBlank()) put("package_name", pkgName)
+                    put("result", resultDesc)
+                },
+            )
+        }
+
+        val doneMsg = "Finished the steps on screen. Let me know what you'd like next."
+        onStatusUpdate("speaking", doneMsg, null)
+        if (isChat) onChatEvent("assistant", doneMsg, null) else onSpeak(doneMsg)
+        return ExecutionOutcome(doneMsg, !isChat)
+    }
+
+    /**
+     * Resolves Gemma-hallucinated or human app aliases (e.g. "aira_agent", "Gmail", "Email")
+     * to an actual permitted Android package so real permitted apps aren't falsely blocked.
+     */
+    private fun resolveTargetPackage(
+        rawPkg: String,
+        action: String,
+        textInput: String,
+        command: String,
+        installedSummary: JSONArray,
+        allowedSet: Set<String>,
+    ): String {
+        val cleaned = rawPkg.trim()
+        val lower = cleaned.lowercase()
+        val cmdLower = command.lowercase()
+
+        if (cleaned.isNotBlank() && (allowedSet.isEmpty() || cleaned in allowedSet)) {
+            if (lower != "aira_agent" && lower != "com.aira.agent" && lower != "aira") {
+                return cleaned
+            }
+        }
+
+        // Handle model confusing agent persona with target package name
+        val isSelfOrGeneric = lower.isBlank() ||
+            lower in setOf("aira_agent", "aira", "com.aira.agent", "assistant", "agent", "default", "app", "email", "mail")
+        val uriLower = textInput.lowercase()
+
+        if (uriLower.startsWith("mailto:") || lower == "gmail" || lower == "email" || lower == "mail" ||
+            (isSelfOrGeneric && (cmdLower.contains("gmail") || cmdLower.contains("email") || cmdLower.contains("mail")))
+        ) {
+            return resolveEmailPackage(installedSummary, allowedSet).orEmpty()
+        }
+
+        if (uriLower.startsWith("aira://camera") || lower == "camera" ||
+            (isSelfOrGeneric && (cmdLower.contains("camera") || cmdLower.contains("photo") || cmdLower.contains("selfie")))
+        ) {
+            return findPermittedByKeyword(installedSummary, allowedSet, listOf("camera")) ?: ""
+        }
+
+        if (cleaned.isNotBlank() && !isSelfOrGeneric) {
+            val match = findPermittedByKeyword(installedSummary, allowedSet, listOf(lower))
+            if (match != null) return match
+        }
+
+        if (isSelfOrGeneric && action == "open_uri") {
+            return ""
+        }
+        return cleaned
+    }
+
+    private fun resolveEmailPackage(installedSummary: JSONArray, allowedSet: Set<String>): String? {
+        val preferred = listOf(
+            "com.google.android.gm",
+            "com.samsung.android.email.provider",
+            "com.microsoft.office.outlook",
+            "com.yahoo.mobile.client.android.mail",
+        )
+        for (p in preferred) {
+            if (allowedSet.isEmpty() || p in allowedSet) {
+                for (i in 0 until installedSummary.length()) {
+                    if (installedSummary.optJSONObject(i)?.optString("package_name") == p) return p
+                }
+                if (allowedSet.contains(p)) return p
+            }
+        }
+        return findPermittedByKeyword(installedSummary, allowedSet, listOf("gmail", "email", "mail"))
+    }
+
+    private fun findPermittedByKeyword(
+        installedSummary: JSONArray,
+        allowedSet: Set<String>,
+        keywords: List<String>,
+    ): String? {
+        for (i in 0 until installedSummary.length()) {
+            val obj = installedSummary.optJSONObject(i) ?: continue
+            val pkg = obj.optString("package_name")
+            val name = obj.optString("app_name").lowercase()
+            if (allowedSet.isNotEmpty() && pkg !in allowedSet) continue
+            if (keywords.any { kw -> name == kw || name.contains(kw) || pkg.lowercase().contains(kw) }) {
+                return pkg
+            }
+        }
+        return null
+    }
+
+    /**
+     * Deterministic Email Composer & Accessibility Auto-Sender:
+     * Opens Gmail/Email with To/Subject/Body pre-filled via mailto:, asks confirmation if sending,
+     * and clicks Gmail's actual Send button via Accessibility UI Tree.
+     */
+    private suspend fun tryHandleEmailTask(
+        command: String,
+        isLocked: Boolean,
+        installedSummary: JSONArray,
+        allowedSet: Set<String>,
+        isChat: Boolean,
+        asrLatencyMs: Long,
+        turnStartMs: Long,
+    ): ExecutionOutcome? {
+        val normalizedCommand = normalizeSpokenEmail(command)
+        val lower = normalizedCommand.lowercase()
+        val emailMatch = Regex("[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}").find(normalizedCommand)
+        val hasEmailIntent = emailMatch != null ||
+            (lower.contains("email") || lower.contains("gmail")) &&
+            (lower.contains("send") || lower.contains("draft") || lower.contains("compose") || lower.contains("write"))
+        if (!hasEmailIntent || emailMatch == null) {
+            return null
+        }
+
+        fun emitChat(type: String, text: String, meta: JSONObject? = null) {
+            if (isChat) onChatEvent(type, text, meta)
+        }
+
+        fun speakVoice(text: String) {
+            if (!isChat) onSpeak(text)
+        }
+
+        if (isLocked) {
+            val lockMsg = "Your phone is locked. Please unlock it first to send emails."
+            onStatusUpdate("speaking", lockMsg, null)
+            emitChat("assistant", lockMsg)
+            speakVoice(lockMsg)
+            return ExecutionOutcome(lockMsg, false)
+        }
+
+        val mailPkg = resolveEmailPackage(installedSummary, allowedSet)
+        if (allowedSet.isNotEmpty() && mailPkg == null) {
+            val msg = "Gmail or Email is not permitted yet. Please allow Gmail in the Permissions screen."
+            onStatusUpdate("error", msg, null)
+            emitChat("error", msg)
+            speakVoice(msg)
+            return ExecutionOutcome(msg, false)
+        }
+
+        val recipient = emailMatch.value
+        val subjectMatch = Regex("subject\\s+([^,;]+?)(?:\\s+(?:saying|say|body|message|content|text)\\s+|$)", RegexOption.IGNORE_CASE).find(normalizedCommand)
+        val bodyMatch = Regex("(?:saying|say|body|message|content|telling\\s+him|telling\\s+her)\\s+(.+)$", RegexOption.IGNORE_CASE).find(normalizedCommand)
+        val briefMatch = Regex("(?:about|regarding|for|asking|explaining)\\s+(.+)$", RegexOption.IGNORE_CASE).find(normalizedCommand)
+
+        var subject = subjectMatch?.groupValues?.get(1)?.trim().orEmpty()
+        var body = bodyMatch?.groupValues?.get(1)?.trim().orEmpty()
+        val briefTopic = briefMatch?.groupValues?.get(1)?.trim().orEmpty()
+
+        // Skydive expansion: when user gives brief info ("about sick leave tomorrow" or short topic),
+        // expand into a complete, polite email via local Gemma 3 1B.
+        val shouldExpand = LocalGemmaEngine.isModelReady(context) && (
+            briefTopic.isNotBlank() ||
+                (body.isBlank() && lower.contains("expand")) ||
+                (body.isNotBlank() && body.split(" ").size <= 5 && subject.isBlank() && !lower.contains("exact"))
+            )
+        if (shouldExpand) {
+            onStatusUpdate("processing", "Writing email for $recipient...", null)
+            emitChat("step", "Expanding email content with local AI...")
+            val expandPrompt = briefTopic.ifBlank { body.ifBlank { normalizedCommand } }
+            val (expSubj, expBody) = LocalGemmaEngine.expandBriefContent(
+                context = context,
+                channel = "email",
+                briefCommand = expandPrompt,
+                recipient = recipient,
+            )
+            if (subject.isBlank()) subject = expSubj
+            body = expBody
+        }
+        if (subject.isBlank()) subject = "Hello"
+
+        val mailUri = buildString {
+            append("mailto:").append(recipient)
+            append("?subject=").append(Uri.encode(subject))
+            if (body.isNotBlank()) {
+                append("&body=").append(Uri.encode(body))
+            }
+        }
+
+        onStatusUpdate("executing", "Opening email composer for $recipient...", null)
+        emitChat("step", "Opening email composer for $recipient...")
+        val launched = AppIntentToolbox.executeUri(context, mailUri, mailPkg ?: "com.google.android.gm")
+        if (!launched) {
+            val err = "Could not open an email app for $recipient."
+            onStatusUpdate("error", err, null)
+            emitChat("error", err)
+            speakVoice(err)
+            return ExecutionOutcome(err, false)
+        }
+
+        val wantsSend = lower.contains("send") && !lower.contains("draft only")
+        if (!wantsSend) {
+            val drafted = "Drafted email to $recipient."
+            recordTurn(command, drafted)
+            onStatusUpdate("speaking", drafted, null)
+            emitChat("assistant", drafted)
+            speakVoice(drafted)
+            return ExecutionOutcome(drafted, true)
+        }
+
+        delay(1250L)
+
+        val confirmPrompt = if (body.isNotBlank()) {
+            "Send email to $recipient?"
+        } else {
+            "Email compose is open for $recipient. Should I tap Send?"
+        }
+        val meta = JSONObject().apply {
+            put("app", mailPkg ?: "Email")
+            put("action", "confirm_required")
+            put("previewText", "To: $recipient\nSubject: $subject" + if (body.isNotBlank()) "\n$body" else "")
+            put("command", command)
+        }
+        emitChat("confirm_card", confirmPrompt, meta)
+        onStatusUpdate("awaiting_confirmation", confirmPrompt, confirmPrompt)
+        speakVoice(confirmPrompt)
+
+        val deferred = CompletableDeferred<Boolean>()
+        pendingConfirmation = deferred
+        val approved = try {
+            deferred.await()
+        } catch (ce: CancellationException) {
+            pendingConfirmation = null
+            throw ce
+        }
+        if (!approved) {
+            val cancelled = "Okay, I left the email as a draft."
+            recordTurn(command, cancelled)
+            onStatusUpdate("speaking", cancelled, null)
+            emitChat("assistant", cancelled)
+            speakVoice(cancelled)
+            return ExecutionOutcome(cancelled, false)
+        }
+
+        val a11y = AiraAccessibilityService.instance
+        if (a11y == null) {
+            val msg = "Compose is open in Gmail. Enable AIRA Accessibility Service in Permissions so I can tap Send automatically."
+            onStatusUpdate("error", msg, null)
+            emitChat("error", msg)
+            speakVoice(msg)
+            return ExecutionOutcome(msg, false)
+        }
+
+        val targetMailPkg = mailPkg ?: "com.google.android.gm"
+        // If user tapped Confirm inside AIRA Chat, bring Gmail Compose back to the foreground before scanning UI Tree
+        var tree = a11y.captureUiTree()
+        if (tree.currentPackage != targetMailPkg) {
+            AppIntentToolbox.launchPermittedApp(context, targetMailPkg, allowedSet)
+            delay(950L)
+            tree = a11y.captureUiTree()
+            if (tree.currentPackage != targetMailPkg) {
+                AppIntentToolbox.executeUri(context, mailUri, targetMailPkg)
+                delay(900L)
+                tree = a11y.captureUiTree()
+            }
+        }
+
+        var sendNodeId: Int? = null
+        for (attempt in 0..1) {
+            for (i in 0 until tree.nodesJson.length()) {
+                val node = tree.nodesJson.optJSONObject(i) ?: continue
+                val desc = node.optString("desc").trim().lowercase()
+                val text = node.optString("text").trim().lowercase()
+                val resId = node.optString("res_id").trim().lowercase()
+                val clickable = node.optBoolean("clickable", false)
+                val isSend = (resId.endsWith(":id/send") || resId == "send" ||
+                    desc == "send" || text == "send" ||
+                    (clickable && (desc.startsWith("send") || text.startsWith("send")) && !desc.contains("sender")))
+                if (isSend) {
+                    sendNodeId = node.optInt("id", -1).takeIf { it >= 0 }
+                    if (sendNodeId != null) break
+                }
+            }
+            if (sendNodeId != null) break
+            delay(450L)
+            tree = a11y.captureUiTree()
+        }
+
+        if (sendNodeId != null && a11y.tapNode(sendNodeId)) {
+            delay(800L)
+            val sentMsg = "Email sent to $recipient."
+            recordTurn(command, sentMsg)
+            recordTaskMemory(command, sentMsg)
+            onStatusUpdate("speaking", sentMsg, null)
+            emitChat("assistant", sentMsg)
+            speakVoice(sentMsg)
+            LatencyTracker.record(
+                TurnLatencySample(
+                    asrMs = asrLatencyMs,
+                    llmMs = 0L,
+                    ttsFirstAudioMs = System.currentTimeMillis() - turnStartMs,
+                    actionMs = System.currentTimeMillis() - turnStartMs,
+                    totalMs = System.currentTimeMillis() - turnStartMs,
+                    provider = "email_intent_a11y",
+                    escalated = false,
+                ),
+            )
+            return ExecutionOutcome(sentMsg, true)
+        }
+
+        val fallbackMsg = "Email compose is open for $recipient, but I couldn't find the Send button on screen yet. You can tap Send or tell me what to adjust."
+        onStatusUpdate("speaking", fallbackMsg, null)
+        emitChat("assistant", fallbackMsg)
+        speakVoice(fallbackMsg)
+        return ExecutionOutcome(fallbackMsg, true)
+    }
+
+    private fun recordTaskMemory(command: String, summary: String) {
+        if (localTaskMemory.size >= 5) {
+            localTaskMemory.clear()
+        }
+        localTaskMemory.addLast("$command -> ${summary.take(60)}")
+    }
+
+    private fun formatRecentChat(): String {
+        if (conversationHistory.isEmpty()) return ""
+        return conversationHistory.toList().takeLast(4).joinToString(" | ") { (r, c) ->
+            "$r:${c.take(50)}"
+        }
+    }
+
+    private fun isDeviceLocked(): Boolean {
+        val km = context.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+        return km?.isKeyguardLocked == true
+    }
+
+    private fun buildPermittedAppsCsv(installed: JSONArray, command: String): String {
+        val cmdLower = command.lowercase()
+        val priorityKeywords = listOf(
+            "gmail", "mail", "camera", "whatsapp", "youtube", "maps",
+            "chrome", "clock", "alarm", "phone", "dialer", "message",
+            "confirmtkt", "settings", "calendar", "contacts",
+        )
+        val ranked = ArrayList<Pair<Int, String>>(installed.length())
+        for (i in 0 until installed.length()) {
+            val obj = installed.optJSONObject(i) ?: continue
+            val name = obj.optString("app_name")
+            val pkg = obj.optString("package_name")
+            if (name.isBlank() || pkg.isBlank()) continue
+            val nameLow = name.lowercase()
+            val pkgLow = pkg.lowercase()
+            val score = when {
+                cmdLower.contains(nameLow) -> 0
+                priorityKeywords.any { kw -> cmdLower.contains(kw) && (nameLow.contains(kw) || pkgLow.contains(kw)) } -> 1
+                priorityKeywords.any { kw -> nameLow.contains(kw) || pkgLow.contains(kw) } -> 2
+                else -> 3
+            }
+            ranked.add(score to "$name:$pkg")
+        }
+        return ranked.sortedBy { it.first }.take(24).joinToString(", ") { it.second }
+    }
+
+    private fun computeScreenSignature(currentPkg: String, nodesJson: JSONArray): String {
+        val sb = StringBuilder(currentPkg).append('|').append(nodesJson.length())
+        val sampleLimit = minOf(nodesJson.length(), 10)
+        for (i in 0 until sampleLimit) {
+            val obj = nodesJson.optJSONObject(i) ?: continue
+            val lbl = obj.optString("text").ifBlank { obj.optString("desc") }.ifBlank { obj.optString("res_id") }
+            if (lbl.isNotBlank()) {
+                sb.append('|').append(lbl.take(18))
+            }
+        }
+        return sb.toString().hashCode().toString()
+    }
+
+    private suspend fun waitForScreenChange(
+        a11y: AiraAccessibilityService,
+        previousSig: String,
+        action: String,
+    ): Boolean {
+        val initialMs = if (action in setOf("open_app", "open_uri", "scroll")) 350L else 240L
+        val maxWaitMs = if (action in setOf("open_app", "open_uri")) 2200L else 1200L
+        delay(initialMs)
+        var elapsed = initialMs
+        while (elapsed < maxWaitMs && AiraVoiceService.isRunning) {
+            val tree = a11y.captureUiTree()
+            val newSig = computeScreenSignature(tree.currentPackage, tree.nodesJson)
+            if (newSig != previousSig) {
+                delay(120L)
+                return true
+            }
+            delay(240L)
+            elapsed += 240L
+        }
+        return false
+    }
+
+    private fun findNodeLabel(nodesJson: JSONArray, targetId: Int?): String {
+        if (targetId == null) return ""
+        for (i in 0 until nodesJson.length()) {
+            val obj = nodesJson.optJSONObject(i) ?: continue
+            if (obj.optInt("id", -1) == targetId) {
+                return obj.optString("text").ifBlank { obj.optString("desc") }.take(40)
+            }
+        }
+        return ""
+    }
+
+    private fun recordTurn(userText: String, assistantText: String) {
+        if (conversationHistory.size >= 8) {
+            conversationHistory.removeFirst()
+            conversationHistory.removeFirst()
+        }
+        conversationHistory.addLast("user" to userText)
+        conversationHistory.addLast("assistant" to assistantText)
+    }
+
+    private fun buildPermittedAppsSnapshot(): JSONArray {
+        val allowed = AiraConfigStore.getPermittedPackages(context)
+        val pm = context.packageManager
+        val arr = JSONArray()
+        for (pkg in allowed) {
+            val label = try {
+                val info = pm.getApplicationInfo(pkg, PackageManager.GET_META_DATA)
+                pm.getApplicationLabel(info).toString()
+            } catch (_: Exception) {
+                pkg
+            }
+            arr.put(
+                JSONObject().apply {
+                    put("package_name", pkg)
+                    put("app_name", label)
+                    put("allowed", true)
+                    put("category", "general")
+                },
+            )
+        }
+        return arr
+    }
+
+    private fun isGeneralQuestion(command: String): Boolean {
+        val low = command.trim().lowercase()
+        val appActionKeywords = listOf(
+            "open ", "launch ", "start ", "tap ", "click ", "press ", "scroll ",
+            "type ", "send ", "draft ", "compose ", "gmail", "email", "whatsapp",
+            "youtube", "camera", "maps", "alarm", "timer", "phone", "call ", "screen",
+            "battery", "time", "date", "message ", "confirmtkt",
+        )
+        if (appActionKeywords.any { low.contains(it) }) {
+            return false
+        }
+        val questionStarters = listOf(
+            "what is ", "what's ", "what are ", "who is ", "who's ", "who are ",
+            "why is ", "why do ", "why does ", "why did ", "how does ", "how do ",
+            "how is ", "how can ", "how to ", "when did ", "when was ", "where is ",
+            "explain ", "tell me about ", "define ", "difference between ",
+            "expand ", "write a ", "give me ", "summarize ", "can you explain",
+        )
+        return low.endsWith("?") || questionStarters.any { low.startsWith(it) }
+    }
+
+    private data class TargetAppPrep(
+        val outcome: ExecutionOutcome? = null,
+        val remainingSubtask: String = "",
+    )
+
+    private data class InstalledLauncherApp(
+        val packageName: String,
+        val label: String,
+    )
+
+    /**
+     * Deterministically fuzzy-matches & launches any installed/permitted app before invoking Gemma,
+     * fixing typos like "confrimticket" -> ConfirmTkt and eliminating slow LLM open_app guesswork.
+     */
+    private suspend fun prepareTargetAppContext(
+        command: String,
+        isLocked: Boolean,
+        allowedSet: Set<String>,
+        isChat: Boolean,
+        asrLatencyMs: Long,
+        turnStartMs: Long,
+    ): TargetAppPrep {
+        fun emitChat(type: String, text: String, meta: JSONObject? = null) {
+            if (isChat) onChatEvent(type, text, meta)
+        }
+
+        fun speakVoice(text: String) {
+            if (!isChat) onSpeak(text)
+        }
+
+        val low = command.trim().lowercase()
+
+        // Fast YouTube intent ("open youtube and play/search ...")
+        val ytMatch = Regex("^(?:open\\s+youtube\\s+(?:and\\s+)?(?:play|search(?:\\s+for)?)\\s+|play\\s+.+\\s+on\\s+youtube|search\\s+youtube\\s+for\\s+)(.+)$", RegexOption.IGNORE_CASE).find(command.trim())
+        if (ytMatch != null && low.contains("youtube")) {
+            val ytPkg = "com.google.android.youtube"
+            if (allowedSet.isNotEmpty() && ytPkg !in allowedSet) {
+                val msg = "YouTube is not permitted. Enable YouTube in the Permissions screen."
+                onStatusUpdate("error", msg, null); emitChat("error", msg); speakVoice(msg)
+                return TargetAppPrep(outcome = ExecutionOutcome(msg, false))
+            }
+            if (isLocked) {
+                val msg = "Please unlock your phone first so I can open YouTube."
+                onStatusUpdate("speaking", msg, null); emitChat("assistant", msg); speakVoice(msg)
+                return TargetAppPrep(outcome = ExecutionOutcome(msg, false))
+            }
+            val query = ytMatch.groupValues[1].trim()
+            val ytUri = "https://www.youtube.com/results?search_query=${Uri.encode(query)}"
+            emitChat("step", "Opening YouTube for \"$query\"...")
+            if (AppIntentToolbox.executeUri(context, ytUri, ytPkg)) {
+                val reply = "Opened YouTube results for $query."
+                recordTurn(command, reply)
+                onStatusUpdate("speaking", reply, null); emitChat("assistant", reply); speakVoice(reply)
+                return TargetAppPrep(outcome = ExecutionOutcome(reply, true))
+            }
+        }
+
+        // Fast Google Maps intent
+        val mapsMatch = Regex("^(?:open\\s+(?:google\\s+)?maps\\s+(?:and\\s+)?(?:find|search|navigate\\s+to|directions\\s+to)\\s+|navigate\\s+to\\s+)(.+)$", RegexOption.IGNORE_CASE).find(command.trim())
+        if (mapsMatch != null) {
+            val mapsPkg = "com.google.android.apps.maps"
+            if (allowedSet.isEmpty() || mapsPkg in allowedSet) {
+                val dest = mapsMatch.groupValues[1].trim()
+                val uri = if (low.contains("navigate") || low.contains("directions")) "google.navigation:q=${Uri.encode(dest)}" else "geo:0,0?q=${Uri.encode(dest)}"
+                emitChat("step", "Opening Maps for $dest...")
+                if (AppIntentToolbox.executeUri(context, uri, mapsPkg)) {
+                    val reply = "Showing $dest in Google Maps."
+                    recordTurn(command, reply)
+                    onStatusUpdate("speaking", reply, null); emitChat("assistant", reply); speakVoice(reply)
+                    return TargetAppPrep(outcome = ExecutionOutcome(reply, true))
+                }
+            }
+        }
+
+        // Generic "open/launch/start <app> [and <subtask>]" fuzzy launcher
+        val openPattern = Regex("^(?:open|launch|start)\\s+(.+?)(?:\\s+(?:and|then|to|for)\\s+(.+))?$", RegexOption.IGNORE_CASE)
+        val match = openPattern.find(command.trim()) ?: return TargetAppPrep()
+        val rawTarget = match.groupValues[1]
+            .replace(Regex("\\b(?:app|application|the|my|please)\\b", RegexOption.IGNORE_CASE), " ")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+        val subtask = match.groupValues[2].trim()
+        if (rawTarget.isBlank()) return TargetAppPrep()
+
+        val allApps = queryAllLauncherApps()
+        val matched = fuzzyMatchInstalledApp(rawTarget, allApps) ?: return TargetAppPrep()
+
+        if (allowedSet.isNotEmpty() && matched.packageName !in allowedSet) {
+            val denied = "${matched.label} is not permitted. Enable it in the Permissions screen."
+            onStatusUpdate("error", denied, null); emitChat("error", denied); speakVoice(denied)
+            return TargetAppPrep(outcome = ExecutionOutcome(denied, false))
+        }
+        if (isLocked) {
+            val lockMsg = "Your phone is locked. Please unlock it first to open ${matched.label}."
+            onStatusUpdate("speaking", lockMsg, null); emitChat("assistant", lockMsg); speakVoice(lockMsg)
+            return TargetAppPrep(outcome = ExecutionOutcome(lockMsg, false))
+        }
+
+        onStatusUpdate("executing", "Opening ${matched.label}...", null)
+        emitChat("step", "Opening ${matched.label}...")
+        val launched = AppIntentToolbox.launchPermittedApp(context, matched.packageName, allowedSet)
+        if (!launched) {
+            val err = "Could not launch ${matched.label}."
+            onStatusUpdate("error", err, null); emitChat("error", err); speakVoice(err)
+            return TargetAppPrep(outcome = ExecutionOutcome(err, false))
+        }
+
+        if (subtask.isBlank()) {
+            val done = "Opened ${matched.label}."
+            recordTurn(command, done)
+            recordTaskMemory(command, done)
+            onStatusUpdate("speaking", done, null); emitChat("assistant", done); speakVoice(done)
+            LatencyTracker.record(
+                TurnLatencySample(
+                    asrMs = asrLatencyMs,
+                    llmMs = 0L,
+                    ttsFirstAudioMs = System.currentTimeMillis() - turnStartMs,
+                    actionMs = System.currentTimeMillis() - turnStartMs,
+                    totalMs = System.currentTimeMillis() - turnStartMs,
+                    provider = "universal_app_launcher",
+                    escalated = false,
+                ),
+            )
+            return TargetAppPrep(outcome = ExecutionOutcome(done, true))
+        }
+
+        // Wait for the launched app's UI Tree to render so Gemma starts directly inside that app!
+        delay(1250L)
+        return TargetAppPrep(remainingSubtask = subtask)
+    }
+
+    private fun queryAllLauncherApps(): List<InstalledLauncherApp> {
+        val pm = context.packageManager
+        val q = Intent(Intent.ACTION_MAIN, null).apply { addCategory(Intent.CATEGORY_LAUNCHER) }
+        val infos = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
+            pm.queryIntentActivities(q, PackageManager.ResolveInfoFlags.of(0L))
+        } else {
+            @Suppress("DEPRECATION")
+            pm.queryIntentActivities(q, 0)
+        }
+        val list = ArrayList<InstalledLauncherApp>(infos.size)
+        val seen = HashSet<String>()
+        for (ri in infos) {
+            val pkg = ri.activityInfo?.packageName ?: continue
+            if (pkg == context.packageName || !seen.add(pkg)) continue
+            val label = ri.loadLabel(pm).toString().trim()
+            if (label.isNotEmpty()) list.add(InstalledLauncherApp(pkg, label))
+        }
+        return list
+    }
+
+    private fun fuzzyMatchInstalledApp(query: String, apps: List<InstalledLauncherApp>): InstalledLauncherApp? {
+        val qNorm = query.lowercase().replace(Regex("[^a-z0-9]"), "")
+        if (qNorm.length < 2) return null
+
+        // Common spoken aliases / typos
+        val qAliased = when {
+            qNorm.contains("confrim") || qNorm.contains("confirmticket") || qNorm.contains("confirmtkt") -> "confirmtkt"
+            qNorm.contains("whereismytrain") -> "whereismytrain"
+            qNorm == "watsapp" || qNorm == "whatsap" -> "whatsapp"
+            qNorm == "gmal" || qNorm == "mail" -> "gmail"
+            else -> qNorm
+        }
+
+        var best: InstalledLauncherApp? = null
+        var bestScore = 0.0
+        for (app in apps) {
+            val labelNorm = app.label.lowercase().replace(Regex("[^a-z0-9]"), "")
+            if (labelNorm == qAliased || labelNorm == qNorm) return app
+            val score = when {
+                labelNorm.contains(qAliased) || qAliased.contains(labelNorm) -> {
+                    0.88 - (kotlin.math.abs(labelNorm.length - qAliased.length) * 0.01)
+                }
+                else -> {
+                    val dist = levenshtein(qAliased, labelNorm)
+                    val maxLen = maxOf(qAliased.length, labelNorm.length)
+                    1.0 - (dist.toDouble() / maxLen.toDouble())
+                }
+            }
+            if (score > bestScore) {
+                bestScore = score
+                best = app
+            }
+        }
+        return if (bestScore >= 0.56) best else null
+    }
+
+    private fun levenshtein(a: String, b: String): Int {
+        val dp = IntArray(b.length + 1) { it }
+        for (i in 1..a.length) {
+            var prev = i - 1
+            dp[0] = i
+            for (j in 1..b.length) {
+                val cur = dp[j]
+                dp[j] = if (a[i - 1] == b[j - 1]) prev else 1 + minOf(dp[j], dp[j - 1], prev)
+                prev = cur
+            }
+        }
+        return dp[b.length]
+    }
+
+    private fun normalizeSpokenEmail(input: String): String {
+        // Convert spoken email phrases like "alex at gmail dot com" -> "alex@gmail.com"
+        return input.replace(
+            Regex(
+                "\\b([a-zA-Z0-9._-]+)\\s+at\\s+(gmail|yahoo|outlook|hotmail|icloud|protonmail|proton)\\s+dot\\s+(com|in|org|net|edu|co\\.in)\\b",
+                RegexOption.IGNORE_CASE,
+            ),
+        ) { mr ->
+            "${mr.groupValues[1].lowercase()}@${mr.groupValues[2].lowercase()}.${mr.groupValues[3].lowercase()}"
+        }
+    }
+}

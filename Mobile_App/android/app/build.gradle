@@ -1,0 +1,96 @@
+apply plugin: "com.android.application"
+apply plugin: "org.jetbrains.kotlin.android"
+apply plugin: "com.facebook.react"
+
+project.ext.vectoricons = [
+    iconFontNames: [ "Ionicons.ttf", "Feather.ttf", "MaterialCommunityIcons.ttf" ]
+]
+apply from: file("../../node_modules/react-native-vector-icons/fonts.gradle")
+
+react {
+    autolinkLibrariesWithApp()
+    // Bundle JS inside the debug APK so it runs standalone on any phone without Metro
+    debuggableVariants = []
+}
+
+android {
+    ndkVersion rootProject.ext.ndkVersion
+    buildToolsVersion rootProject.ext.buildToolsVersion
+    compileSdk rootProject.ext.compileSdkVersion
+
+    kotlinOptions {
+        freeCompilerArgs += ["-Xskip-metadata-version-check"]
+    }
+
+    namespace "com.aira.agent"
+    defaultConfig {
+        applicationId "com.aira.agent"
+        minSdkVersion rootProject.ext.minSdkVersion
+        targetSdkVersion rootProject.ext.targetSdkVersion
+        versionCode 1
+        versionName "1.0.0"
+    }
+
+    signingConfigs {
+        aira {
+            storeFile file("aira-signing.keystore")
+            storePassword "aira2026secure"
+            keyAlias "aira_key"
+            keyPassword "aira2026secure"
+            enableV1Signing true
+            enableV2Signing true
+            enableV3Signing true
+        }
+    }
+
+    packagingOptions {
+        jniLibs {
+            useLegacyPackaging = true
+            pickFirsts += ["lib/**/libc++_shared.so"]
+        }
+    }
+
+    buildTypes {
+        debug {
+            signingConfig signingConfigs.aira
+        }
+        release {
+            signingConfig signingConfigs.aira
+            minifyEnabled false
+            proguardFiles getDefaultProguardFile("proguard-android.txt"), "proguard-rules.pro"
+        }
+    }
+}
+
+dependencies {
+    implementation("com.facebook.react:react-android")
+    implementation("com.facebook.react:hermes-android")
+    implementation("com.squareup.okhttp3:okhttp:4.12.0")
+    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
+
+    // Phase 1 & 3: Local offline spontaneous Wake Word + Streaming ASR (Vosk + optional Porcupine)
+    implementation("ai.picovoice:porcupine-android:4.0.2")
+    implementation("com.alphacephei:vosk-android:0.3.75")
+
+    // Phase 2: Noise-resistant audio (Silero DNN VAD + WebRTC VAD + RNNoise via audx-android)
+    implementation("com.github.gkonovalov.android-vad:silero:2.0.10")
+    implementation("com.github.gkonovalov.android-vad:webrtc:2.0.10")
+    implementation("com.github.rizukirr:audx-android:1.1.2")
+
+    // Phase 4: Local-Only Gemma 3 1B LLM inference via MediaPipe GenAI
+    implementation("com.google.mediapipe:tasks-genai:0.10.35")
+}
+
+configurations.all {
+    resolutionStrategy {
+        force("androidx.core:core:1.15.0")
+        force("androidx.core:core-ktx:1.15.0")
+        force("org.jetbrains.kotlin:kotlin-stdlib:1.9.24")
+        force("org.jetbrains.kotlin:kotlin-stdlib-jdk7:1.9.24")
+        force("org.jetbrains.kotlin:kotlin-stdlib-jdk8:1.9.24")
+        force("org.jetbrains.kotlin:kotlin-stdlib-common:1.9.24")
+        force("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
+        force("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.8.1")
+        force("org.jetbrains.kotlinx:kotlinx-coroutines-core-jvm:1.8.1")
+    }
+}
