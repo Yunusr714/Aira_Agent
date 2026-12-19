@@ -29,7 +29,7 @@ object AiraConfigStore {
     const val DEFAULT_GEMMA_URL =
         "https://huggingface.co/aquhm/gemma3-1b-it-int4-litert/resolve/main/gemma3-1b-it-int4.task"
     const val DEFAULT_QWEN_URL =
-        "https://huggingface.co/paulsp94/Qwen3.5-2B-LiteRT-LM/resolve/main/qwen35_2b_q4.litertlm"
+        "https://huggingface.co/litert-community/Qwen3.5-2B/resolve/main/Qwen3.5-2B_int8.litertlm"
     const val DEFAULT_VOSK_URL =
         "https://huggingface.co/tech-guy-1991-A/vosk-model-small-en-us-0.15/resolve/main/vosk-model-small-en-us-0.15.zip"
 
@@ -112,7 +112,7 @@ object AiraConfigStore {
     fun getDefaultQwenModelFile(context: Context): File {
         val dir = File(context.applicationContext.filesDir, "models")
         if (!dir.exists()) dir.mkdirs()
-        return File(dir, "qwen35_2b_q4.litertlm")
+        return File(dir, "Qwen3.5-2B_int8.litertlm")
     }
 
     fun setQwenModelPath(context: Context, path: String) {
@@ -121,7 +121,16 @@ object AiraConfigStore {
 
     fun getQwenModelPath(context: Context): String {
         val saved = prefs(context).getString(KEY_QWEN_MODEL_PATH, "")?.trim().orEmpty()
-        if (saved.isNotEmpty()) return saved
+        if (saved.isNotEmpty()) {
+            // Migrate away from incompatible qwen35_2b_q4.litertlm / v0200 composite bundles
+            if (saved.endsWith("qwen35_2b_q4.litertlm", ignoreCase = true) ||
+                saved.endsWith("Qwen3.5-2B_int8_gpu_composite_v0200.litertlm", ignoreCase = true)
+            ) {
+                prefs(context).edit().remove(KEY_QWEN_MODEL_PATH).apply()
+            } else {
+                return saved
+            }
+        }
         return getDefaultQwenModelFile(context).absolutePath
     }
 

@@ -43,7 +43,7 @@ const SCREEN_WIDTH = Dimensions.get('window').width;
 const FALLBACK_GEMMA_URL =
   'https://huggingface.co/aquhm/gemma3-1b-it-int4-litert/resolve/main/gemma3-1b-it-int4.task';
 const FALLBACK_QWEN_URL =
-  'https://huggingface.co/paulsp94/Qwen3.5-2B-LiteRT-LM/resolve/main/qwen35_2b_q4.litertlm';
+  'https://huggingface.co/litert-community/Qwen3.5-2B/resolve/main/Qwen3.5-2B_int8.litertlm';
 const FALLBACK_VOSK_URL =
   'https://huggingface.co/tech-guy-1991-A/vosk-model-small-en-us-0.15/resolve/main/vosk-model-small-en-us-0.15.zip';
 
@@ -1076,7 +1076,7 @@ export const HomeScreen: React.FC = () => {
                         <Ionicons name="checkmark-circle" size={16} color={COLORS.primary} />
                       )}
                     </View>
-                    <Text style={styles.modelSelectorEngine}>LiteRT-LM Engine • 1.02 GB</Text>
+                    <Text style={styles.modelSelectorEngine}>LiteRT-LM Engine • 1.97 GB</Text>
                     <Text
                       style={[
                         styles.modelSelectorState,
@@ -1195,7 +1195,7 @@ export const HomeScreen: React.FC = () => {
                   style={styles.modalInput}
                   value={qwenUrl}
                   onChangeText={setQwenUrl}
-                  placeholder="https://...qwen35_2b_q4.litertlm"
+                  placeholder="https://...Qwen3.5-2B_int8.litertlm"
                   placeholderTextColor={COLORS.textMuted}
                   autoCapitalize="none"
                 />
@@ -1231,7 +1231,7 @@ export const HomeScreen: React.FC = () => {
                         ? 'Downloading Qwen 3.5 2B...'
                         : qwenStatus.ready
                         ? 'Re-download Qwen 3.5 2B'
-                        : 'Download Qwen 3.5 2B (~1.02 GB)'}
+                        : 'Download Qwen 3.5 2B (~1.97 GB)'}
                     </Text>
                   </TouchableOpacity>
                   {qwenStatus.ready && (

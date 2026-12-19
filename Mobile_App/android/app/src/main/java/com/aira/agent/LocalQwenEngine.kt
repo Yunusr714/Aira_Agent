@@ -18,23 +18,28 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * On-Device Qwen 3.5 2B Engine powered by Google LiteRT-LM (`litertlm-android:0.21.0`):
- *  - Loads `.litertlm` INT4 weights cleanly with GPU -> CPU fallback.
+ * On-Device Qwen 3.5 2B Engine powered by Google LiteRT-LM (`litertlm-android:0.19.1`):
+ *  - Loads official `Qwen3.5-2B_int8.litertlm` cleanly with CPU-first (recommended for 8GB Android) -> GPU fallback.
  *  - Uses `ThinkingConfig(enableThinking = false)` + `SamplerConfig` + early-stop on JSON `}`
- *    for crisp 1-4s mobile agent execution & Skydive content expansion.
+ *    for crisp mobile agent execution & Skydive content expansion.
  */
 object LocalQwenEngine {
 
     private const val TAG = "AIRA_QWEN"
     private const val MIN_MODEL_BYTES = 100_000_000L
     private const val MAX_CONTEXT_TOKENS = 1024
-    private const val STREAM_TIMEOUT_SEC = 18L
+    private const val STREAM_TIMEOUT_SEC = 30L
 
     private val lock = Any()
     private var engine: Engine? = null
     private var loadedPath: String = ""
 
     fun isModelReady(context: Context): Boolean {
+        // Remove legacy qwen35_2b_q4.litertlm if present since it lacks prefill signatures
+        val legacy = File(File(context.applicationContext.filesDir, "models"), "qwen35_2b_q4.litertlm")
+        if (legacy.exists()) {
+            LocalLlmRouter.deleteFileAndTmp(legacy)
+        }
         val f = File(AiraConfigStore.getQwenModelPath(context))
         return f.exists() && f.isFile && f.length() >= MIN_MODEL_BYTES
     }
@@ -226,23 +231,28 @@ object LocalQwenEngine {
         releaseLocked()
         val cacheDir = File(modelPath).parentFile?.absolutePath
         val initializedEngine = try {
-            val gpuCfg = EngineConfig(
-                modelPath = modelPath,
-                backend = Backend.GPU(),
-                maxNumTokens = MAX_CONTEXT_TOKENS,
-                cacheDir = cacheDir,
-            )
-            Log.i(TAG, "Initializing Qwen 3.5 2B via LiteRT-LM GPU (maxTokens=$MAX_CONTEXT_TOKENS)")
-            Engine(gpuCfg).apply { initialize() }
-        } catch (gpuErr: Throwable) {
-            Log.w(TAG, "LiteRT-LM GPU init failed (${gpuErr.message}); falling back to CPU")
             val cpuCfg = EngineConfig(
                 modelPath = modelPath,
                 backend = Backend.CPU(),
                 maxNumTokens = MAX_CONTEXT_TOKENS,
                 cacheDir = cacheDir,
             )
+            Log.i(TAG, "Initializing Qwen 3.5 2B via LiteRT-LM CPU (maxTokens=$MAX_CONTEXT_TOKENS)")
             Engine(cpuCfg).apply { initialize() }
+        } catch (cpuErr: Throwable) {
+            Log.w(TAG, "LiteRT-LM CPU init failed (${cpuErr.message}); falling back to GPU")
+            try {
+                val gpuCfg = EngineConfig(
+                    modelPath = modelPath,
+                    backend = Backend.GPU(),
+                    maxNumTokens = MAX_CONTEXT_TOKENS,
+                    cacheDir = cacheDir,
+                )
+                Engine(gpuCfg).apply { initialize() }
+            } catch (gpuErr: Throwable) {
+                Log.e(TAG, "LiteRT-LM GPU fallback also failed (${gpuErr.message})", gpuErr)
+                throw gpuErr
+            }
         }
         engine = initializedEngine
         loadedPath = modelPath
