@@ -19,10 +19,17 @@ object AiraConfigStore {
     private const val KEY_WAKE_PNN_PATH = "wake_ppn_path"
     private const val KEY_WAKE_SENSITIVITY = "wake_sensitivity"
     private const val KEY_GEMMA_MODEL_PATH = "gemma_model_path"
+    private const val KEY_QWEN_MODEL_PATH = "qwen_model_path"
+    private const val KEY_ACTIVE_LOCAL_MODEL = "active_local_model"
     private const val KEY_NOISE_ENV = "noise_environment"
+
+    const val MODEL_GEMMA_3_1B = "gemma_3_1b"
+    const val MODEL_QWEN_3_5_2B = "qwen_3_5_2b"
 
     const val DEFAULT_GEMMA_URL =
         "https://huggingface.co/aquhm/gemma3-1b-it-int4-litert/resolve/main/gemma3-1b-it-int4.task"
+    const val DEFAULT_QWEN_URL =
+        "https://huggingface.co/paulsp94/Qwen3.5-2B-LiteRT-LM/resolve/main/qwen35_2b_q4.litertlm"
     const val DEFAULT_VOSK_URL =
         "https://huggingface.co/tech-guy-1991-A/vosk-model-small-en-us-0.15/resolve/main/vosk-model-small-en-us-0.15.zip"
 
@@ -101,6 +108,30 @@ object AiraConfigStore {
         if (saved.isNotEmpty()) return saved
         return getDefaultGemmaModelFile(context).absolutePath
     }
+
+    fun getDefaultQwenModelFile(context: Context): File {
+        val dir = File(context.applicationContext.filesDir, "models")
+        if (!dir.exists()) dir.mkdirs()
+        return File(dir, "qwen35_2b_q4.litertlm")
+    }
+
+    fun setQwenModelPath(context: Context, path: String) {
+        prefs(context).edit().putString(KEY_QWEN_MODEL_PATH, path.trim()).apply()
+    }
+
+    fun getQwenModelPath(context: Context): String {
+        val saved = prefs(context).getString(KEY_QWEN_MODEL_PATH, "")?.trim().orEmpty()
+        if (saved.isNotEmpty()) return saved
+        return getDefaultQwenModelFile(context).absolutePath
+    }
+
+    fun setActiveLocalModel(context: Context, modelId: String) {
+        val normalized = if (modelId == MODEL_QWEN_3_5_2B) MODEL_QWEN_3_5_2B else MODEL_GEMMA_3_1B
+        prefs(context).edit().putString(KEY_ACTIVE_LOCAL_MODEL, normalized).apply()
+    }
+
+    fun getActiveLocalModel(context: Context): String =
+        prefs(context).getString(KEY_ACTIVE_LOCAL_MODEL, MODEL_GEMMA_3_1B) ?: MODEL_GEMMA_3_1B
 
     fun getVoskModelDir(context: Context): File {
         val dir = File(context.applicationContext.filesDir, "vosk-model")

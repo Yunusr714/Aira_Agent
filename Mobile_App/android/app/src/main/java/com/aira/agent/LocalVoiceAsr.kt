@@ -45,6 +45,14 @@ class LocalVoiceAsr(private val context: Context) {
             return bytes / (1024L * 1024L)
         }
 
+        fun deleteModel(context: Context): Boolean {
+            val dir = AiraConfigStore.getVoskModelDir(context)
+            val ok = if (dir.exists()) dir.deleteRecursively() else true
+            val tmpZip = File(context.applicationContext.cacheDir, "vosk-model.zip.tmp")
+            if (tmpZip.exists()) tmpZip.delete()
+            return ok
+        }
+
         fun downloadAndInstallModel(
             context: Context,
             url: String = AiraConfigStore.DEFAULT_VOSK_URL,

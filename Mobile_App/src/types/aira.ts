@@ -1,4 +1,5 @@
 export type LlmProvider = 'gemma_local';
+export type LocalModelId = 'gemma_3_1b' | 'qwen_3_5_2b';
 
 export type AssistantWireState =
   | 'idle'
@@ -83,6 +84,7 @@ export interface LocalModelStatus {
   sizeMb: number;
   path: string;
   defaultUrl?: string;
+  deleted?: boolean;
 }
 
 export interface DownloadProgress {
@@ -103,6 +105,8 @@ export interface BenchmarkMetrics {
   noiseEnvironment: NoiseEnvironment | string;
   hasPicovoiceKey: boolean;
   gemmaReady: boolean;
+  qwenReady?: boolean;
+  activeLocalModel?: LocalModelId | string;
   voskReady: boolean;
 }
 

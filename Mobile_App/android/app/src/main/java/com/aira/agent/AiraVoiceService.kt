@@ -280,7 +280,7 @@ class AiraVoiceService : Service(), TextToSpeech.OnInitListener {
         commandJob?.cancel()
         mainHandler.removeCallbacksAndMessages(null)
         voiceCapture.stop()
-        LocalGemmaEngine.release()
+        LocalLlmRouter.releaseAll()
         overlay.hide()
         tts?.stop()
         tts?.shutdown()

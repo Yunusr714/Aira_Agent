@@ -114,9 +114,19 @@ export const AiraBridge = {
     return NativeAira.syncRuntimeConfig(backendUrl, authToken, hybridMode);
   },
 
-  async setActiveLlmProvider(provider: string): Promise<boolean> {
-    if (!NativeAira?.setActiveLlmProvider) return true;
+  async setActiveLlmProvider(provider: string): Promise<string> {
+    if (!NativeAira?.setActiveLlmProvider) return 'gemma_3_1b';
     return NativeAira.setActiveLlmProvider(provider);
+  },
+
+  async getActiveLocalModel(): Promise<string> {
+    if (!NativeAira?.getActiveLocalModel) return 'gemma_3_1b';
+    return NativeAira.getActiveLocalModel();
+  },
+
+  async setActiveLocalModel(modelId: string): Promise<string> {
+    if (!NativeAira?.setActiveLocalModel) return modelId;
+    return NativeAira.setActiveLocalModel(modelId);
   },
 
   async getLocalVoiceModelStatus(): Promise<LocalModelStatus> {
@@ -131,6 +141,13 @@ export const AiraBridge = {
       throw new Error('Native voice downloader unavailable');
     }
     return NativeAira.downloadLocalVoiceModel(url);
+  },
+
+  async deleteLocalVoiceModel(): Promise<LocalModelStatus> {
+    if (!NativeAira?.deleteLocalVoiceModel) {
+      throw new Error('Native voice deleter unavailable');
+    }
+    return NativeAira.deleteLocalVoiceModel();
   },
 
   async configureVoiceEngine(
@@ -156,6 +173,34 @@ export const AiraBridge = {
     return NativeAira.downloadGemmaModel(url);
   },
 
+  async deleteGemmaModel(): Promise<LocalModelStatus> {
+    if (!NativeAira?.deleteGemmaModel) {
+      throw new Error('Native Gemma deleter unavailable');
+    }
+    return NativeAira.deleteGemmaModel();
+  },
+
+  async getQwenModelStatus(): Promise<LocalModelStatus> {
+    if (!NativeAira?.getQwenModelStatus) {
+      return {ready: false, sizeMb: 0, path: ''};
+    }
+    return NativeAira.getQwenModelStatus();
+  },
+
+  async downloadQwenModel(url: string): Promise<LocalModelStatus> {
+    if (!NativeAira?.downloadQwenModel) {
+      throw new Error('Native Qwen LiteRT-LM downloader unavailable');
+    }
+    return NativeAira.downloadQwenModel(url);
+  },
+
+  async deleteQwenModel(): Promise<LocalModelStatus> {
+    if (!NativeAira?.deleteQwenModel) {
+      throw new Error('Native Qwen LiteRT-LM deleter unavailable');
+    }
+    return NativeAira.deleteQwenModel();
+  },
+
   async getBenchmarkMetrics(): Promise<BenchmarkMetrics> {
     if (!NativeAira?.getBenchmarkMetrics) {
       return {
@@ -165,11 +210,13 @@ export const AiraBridge = {
         avgTtsFirstAudioMs: 0,
         avgActionMs: 0,
         avgTotalMs: 0,
-        lastProvider: 'gemma_local',
+        lastProvider: 'gemma_3_1b',
         lastEscalated: false,
         noiseEnvironment: 'balanced',
         hasPicovoiceKey: false,
         gemmaReady: false,
+        qwenReady: false,
+        activeLocalModel: 'gemma_3_1b',
         voskReady: false,
       };
     }
@@ -191,6 +238,12 @@ export const AiraBridge = {
   subscribeModelDownloadProgress(listener: (progress: DownloadProgress) => void): () => void {
     if (!emitter) return () => {};
     const sub = emitter.addListener('AiraModelDownloadProgress', listener);
+    return () => sub.remove();
+  },
+
+  subscribeQwenDownloadProgress(listener: (progress: DownloadProgress) => void): () => void {
+    if (!emitter) return () => {};
+    const sub = emitter.addListener('AiraQwenDownloadProgress', listener);
     return () => sub.remove();
   },
 

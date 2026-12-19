@@ -74,7 +74,7 @@ class AgentLoopRunner(
             val local = LocalIntentEngine.tryHandle(
                 context = context,
                 rawCommand = command,
-                allowLocalAppLaunch = !LocalGemmaEngine.isModelReady(context),
+                allowLocalAppLaunch = !LocalLlmRouter.isAnyModelReady(context),
             )
             if (local.handled) {
                 if (isLocked && local.launchedPackage.isNotBlank()) {
@@ -121,19 +121,19 @@ class AgentLoopRunner(
             return emailOutcome
         }
 
-        if (!LocalGemmaEngine.isModelReady(context)) {
-            val msg = "Download Gemma 3 1B Local in Setup to run full AI chat & multi-app automation."
+        if (!LocalLlmRouter.isAnyModelReady(context)) {
+            val msg = "Download Gemma 3 1B or Qwen 3.5 2B in Setup to run full AI chat & multi-app automation."
             onStatusUpdate("error", msg, null)
             emitChat("error", msg)
             speakVoice(msg)
             return ExecutionOutcome(msg, false)
         }
 
-        // Step 3: General Questions / Conversational Explanations via clean plain-text Gemma Q&A (zero echo)
+        // Step 3: General Questions / Conversational Explanations via clean plain-text local LLM Q&A (zero echo)
         if (isGeneralQuestion(command)) {
             onStatusUpdate("processing", "Thinking locally...", null)
             val llmStartMs = System.currentTimeMillis()
-            val answer = LocalGemmaEngine.answerQuestionClean(
+            val answer = LocalLlmRouter.answerQuestionClean(
                 context = context,
                 question = command,
                 memorySummary = localTaskMemory.joinToString(" | "),
@@ -152,7 +152,7 @@ class AgentLoopRunner(
                     ttsFirstAudioMs = System.currentTimeMillis() - turnStartMs,
                     actionMs = 0L,
                     totalMs = System.currentTimeMillis() - turnStartMs,
-                    provider = "gemma_qa_clean",
+                    provider = LocalLlmRouter.activeModelId(context),
                     escalated = false,
                 ),
             )
@@ -200,7 +200,7 @@ class AgentLoopRunner(
             )
 
             val llmStartMs = System.currentTimeMillis()
-            val decision = LocalGemmaEngine.planLocalStep(
+            val decision = LocalLlmRouter.planLocalStep(
                 context = context,
                 command = effectiveCommand,
                 currentPkg = currentPkg,
@@ -541,7 +541,7 @@ class AgentLoopRunner(
 
         // Skydive expansion: when user gives brief info ("about sick leave tomorrow" or short topic),
         // expand into a complete, polite email via local Gemma 3 1B.
-        val shouldExpand = LocalGemmaEngine.isModelReady(context) && (
+        val shouldExpand = LocalLlmRouter.isAnyModelReady(context) && (
             briefTopic.isNotBlank() ||
                 (body.isBlank() && lower.contains("expand")) ||
                 (body.isNotBlank() && body.split(" ").size <= 5 && subject.isBlank() && !lower.contains("exact"))
@@ -550,7 +550,7 @@ class AgentLoopRunner(
             onStatusUpdate("processing", "Writing email for $recipient...", null)
             emitChat("step", "Expanding email content with local AI...")
             val expandPrompt = briefTopic.ifBlank { body.ifBlank { normalizedCommand } }
-            val (expSubj, expBody) = LocalGemmaEngine.expandBriefContent(
+            val (expSubj, expBody) = LocalLlmRouter.expandBriefContent(
                 context = context,
                 channel = "email",
                 briefCommand = expandPrompt,

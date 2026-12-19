@@ -33,6 +33,7 @@ import {
   ChatMessage,
   DownloadProgress,
   InstalledAppItem,
+  LocalModelId,
   LocalModelStatus,
   NoiseEnvironment,
 } from '../types/aira';
@@ -41,6 +42,8 @@ const SCREEN_WIDTH = Dimensions.get('window').width;
 
 const FALLBACK_GEMMA_URL =
   'https://huggingface.co/aquhm/gemma3-1b-it-int4-litert/resolve/main/gemma3-1b-it-int4.task';
+const FALLBACK_QWEN_URL =
+  'https://huggingface.co/paulsp94/Qwen3.5-2B-LiteRT-LM/resolve/main/qwen35_2b_q4.litertlm';
 const FALLBACK_VOSK_URL =
   'https://huggingface.co/tech-guy-1991-A/vosk-model-small-en-us-0.15/resolve/main/vosk-model-small-en-us-0.15.zip';
 
@@ -103,6 +106,8 @@ export const HomeScreen: React.FC = () => {
 
   // Local AI & Voice Setup Modal
   const [setupOpen, setSetupOpen] = useState(false);
+  const [activeModel, setActiveModel] = useState<LocalModelId>('gemma_3_1b');
+
   const [gemmaStatus, setGemmaStatus] = useState<LocalModelStatus>({
     ready: false,
     sizeMb: 0,
@@ -113,6 +118,16 @@ export const HomeScreen: React.FC = () => {
   const [gemmaDlProgress, setGemmaDlProgress] = useState<DownloadProgress | null>(null);
   const [downloadingGemma, setDownloadingGemma] = useState(false);
 
+  const [qwenStatus, setQwenStatus] = useState<LocalModelStatus>({
+    ready: false,
+    sizeMb: 0,
+    path: '',
+    defaultUrl: FALLBACK_QWEN_URL,
+  });
+  const [qwenUrl, setQwenUrl] = useState(FALLBACK_QWEN_URL);
+  const [qwenDlProgress, setQwenDlProgress] = useState<DownloadProgress | null>(null);
+  const [downloadingQwen, setDownloadingQwen] = useState(false);
+
   const [voskStatus, setVoskStatus] = useState<LocalModelStatus>({
     ready: false,
     sizeMb: 0,
@@ -122,6 +137,7 @@ export const HomeScreen: React.FC = () => {
   const [voskUrl, setVoskUrl] = useState(FALLBACK_VOSK_URL);
   const [voskDlProgress, setVoskDlProgress] = useState<DownloadProgress | null>(null);
   const [downloadingVosk, setDownloadingVosk] = useState(false);
+  const [deletingModel, setDeletingModel] = useState<string | null>(null);
 
   const [picovoiceKey, setPicovoiceKey] = useState('');
   const [noiseEnv, setNoiseEnv] = useState<NoiseEnvironment>('balanced');
@@ -155,24 +171,31 @@ export const HomeScreen: React.FC = () => {
   }, []);
 
   const refreshLocalModelsAndMetrics = useCallback(async () => {
-    const [gSt, vSt, bm] = await Promise.all([
+    const [gSt, qSt, vSt, activeId, bm] = await Promise.all([
       AiraBridge.getGemmaModelStatus(),
+      AiraBridge.getQwenModelStatus(),
       AiraBridge.getLocalVoiceModelStatus(),
+      AiraBridge.getActiveLocalModel(),
       AiraBridge.getBenchmarkMetrics(),
     ]);
     setGemmaStatus(gSt);
     if (gSt.defaultUrl && gemmaUrl === FALLBACK_GEMMA_URL) {
       setGemmaUrl(gSt.defaultUrl);
     }
+    setQwenStatus(qSt);
+    if (qSt.defaultUrl && qwenUrl === FALLBACK_QWEN_URL) {
+      setQwenUrl(qSt.defaultUrl);
+    }
     setVoskStatus(vSt);
     if (vSt.defaultUrl && voskUrl === FALLBACK_VOSK_URL) {
       setVoskUrl(vSt.defaultUrl);
     }
+    setActiveModel(activeId === 'qwen_3_5_2b' ? 'qwen_3_5_2b' : 'gemma_3_1b');
     setBenchmarks(bm);
     if (bm.noiseEnvironment) {
       setNoiseEnv(bm.noiseEnvironment as NoiseEnvironment);
     }
-  }, [gemmaUrl, voskUrl]);
+  }, [gemmaUrl, qwenUrl, voskUrl]);
 
   const loadInstalledApps = useCallback(async () => {
     setLoadingApps(true);
@@ -232,6 +255,9 @@ export const HomeScreen: React.FC = () => {
     const unsubGemma = AiraBridge.subscribeModelDownloadProgress(p => {
       setGemmaDlProgress(p);
     });
+    const unsubQwen = AiraBridge.subscribeQwenDownloadProgress(p => {
+      setQwenDlProgress(p);
+    });
     const unsubVosk = AiraBridge.subscribeVoiceDownloadProgress(p => {
       setVoskDlProgress(p);
     });
@@ -246,6 +272,7 @@ export const HomeScreen: React.FC = () => {
       unsubStatus();
       unsubChat();
       unsubGemma();
+      unsubQwen();
       unsubVosk();
       appStateSub.remove();
     };
@@ -373,6 +400,12 @@ export const HomeScreen: React.FC = () => {
     await persistAllowedPackages(updated);
   };
 
+  const handleSelectLocalModel = async (modelId: LocalModelId) => {
+    const selected = await AiraBridge.setActiveLocalModel(modelId);
+    setActiveModel(selected === 'qwen_3_5_2b' ? 'qwen_3_5_2b' : 'gemma_3_1b');
+    await refreshLocalModelsAndMetrics();
+  };
+
   const handleDownloadGemma = async () => {
     if (downloadingGemma) return;
     setDownloadingGemma(true);
@@ -380,12 +413,30 @@ export const HomeScreen: React.FC = () => {
     try {
       const res = await AiraBridge.downloadGemmaModel(gemmaUrl);
       setGemmaStatus(res);
-      Alert.alert('Gemma 3 1B Ready', 'On-device AI model downloaded and activated.');
+      await AiraBridge.setActiveLocalModel('gemma_3_1b');
+      Alert.alert('Gemma 3 1B Ready', 'On-device MediaPipe model downloaded and activated.');
       await refreshLocalModelsAndMetrics();
     } catch (e: any) {
       Alert.alert('Gemma Download Failed', e?.message || 'Check network and retry.');
     } finally {
       setDownloadingGemma(false);
+    }
+  };
+
+  const handleDownloadQwen = async () => {
+    if (downloadingQwen) return;
+    setDownloadingQwen(true);
+    setQwenDlProgress({percent: 0, downloadedMb: 0, totalMb: 1020});
+    try {
+      const res = await AiraBridge.downloadQwenModel(qwenUrl);
+      setQwenStatus(res);
+      setActiveModel('qwen_3_5_2b');
+      Alert.alert('Qwen 3.5 2B Ready', 'LiteRT-LM Qwen 3.5 2B downloaded and set as active AI.');
+      await refreshLocalModelsAndMetrics();
+    } catch (e: any) {
+      Alert.alert('Qwen Download Failed', e?.message || 'Check network or storage and retry.');
+    } finally {
+      setDownloadingQwen(false);
     }
   };
 
@@ -403,6 +454,40 @@ export const HomeScreen: React.FC = () => {
     } finally {
       setDownloadingVosk(false);
     }
+  };
+
+  const handleDeleteModel = (kind: 'gemma' | 'qwen' | 'vosk', label: string) => {
+    Alert.alert(
+      `Delete ${label}?`,
+      'This removes the downloaded model files from your phone to free storage. You can re-download anytime.',
+      [
+        {text: 'Cancel', style: 'cancel'},
+        {
+          text: 'Delete',
+          style: 'destructive',
+          onPress: async () => {
+            setDeletingModel(kind);
+            try {
+              if (kind === 'gemma') {
+                const res = await AiraBridge.deleteGemmaModel();
+                setGemmaStatus(res);
+              } else if (kind === 'qwen') {
+                const res = await AiraBridge.deleteQwenModel();
+                setQwenStatus(res);
+              } else {
+                const res = await AiraBridge.deleteLocalVoiceModel();
+                setVoskStatus(res);
+              }
+              await refreshLocalModelsAndMetrics();
+            } catch (e: any) {
+              Alert.alert('Delete Failed', e?.message || `Could not delete ${label}.`);
+            } finally {
+              setDeletingModel(null);
+            }
+          },
+        },
+      ],
+    );
   };
 
   const handleSaveVoiceConfig = async (nextEnv?: NoiseEnvironment) => {
@@ -535,15 +620,15 @@ export const HomeScreen: React.FC = () => {
                 setSetupOpen(true);
               }}>
               <Feather name="sliders" size={19} color={COLORS.textSecondary} />
-              {(!gemmaStatus.ready || !voskStatus.ready) && (
+              {((!gemmaStatus.ready && !qwenStatus.ready) || !voskStatus.ready) && (
                 <View style={[styles.badgeDot, {backgroundColor: COLORS.warning}]} />
               )}
             </TouchableOpacity>
           </View>
         </View>
 
-        {/* Local Model Readiness Banner (only if Gemma or Vosk missing) */}
-        {(!gemmaStatus.ready || !voskStatus.ready) && (
+        {/* Local Model Readiness Banner (only if no local LLM or Vosk missing) */}
+        {((!gemmaStatus.ready && !qwenStatus.ready) || !voskStatus.ready) && (
           <TouchableOpacity
             style={styles.setupBanner}
             onPress={() => {
@@ -553,10 +638,10 @@ export const HomeScreen: React.FC = () => {
             <View style={styles.setupBannerLeft}>
               <Ionicons name="hardware-chip-outline" size={18} color={COLORS.accent} />
               <Text style={styles.setupBannerText}>
-                {!gemmaStatus.ready && !voskStatus.ready
-                  ? 'Download Gemma 3 1B + Offline Voice Pack for full hands-free AI'
-                  : !gemmaStatus.ready
-                  ? 'Download Gemma 3 1B (529 MB) for complex multi-app reasoning'
+                {!gemmaStatus.ready && !qwenStatus.ready && !voskStatus.ready
+                  ? 'Download a local LLM (Gemma 3 1B or Qwen 3.5 2B) + Offline Voice Pack'
+                  : !gemmaStatus.ready && !qwenStatus.ready
+                  ? 'Download Gemma 3 1B or Qwen 3.5 2B (LiteRT-LM) for local AI reasoning'
                   : 'Download Offline Voice Pack (39 MB) for wake-up speech'}
               </Text>
             </View>
@@ -950,12 +1035,65 @@ export const HomeScreen: React.FC = () => {
             </View>
 
             <ScrollView contentContainerStyle={styles.modalBody}>
-              {/* 1. Gemma 3 1B Local */}
+              {/* 0. Active On-Device LLM Switcher */}
+              <View style={styles.setupCard}>
+                <View style={styles.setupTitleRow}>
+                  <Ionicons name="swap-horizontal" size={18} color={COLORS.accent} />
+                  <Text style={styles.setupCardTitle}>Active Local AI Engine</Text>
+                </View>
+                <View style={styles.modelSelectorRow}>
+                  <TouchableOpacity
+                    style={[
+                      styles.modelSelectorCard,
+                      activeModel === 'gemma_3_1b' && styles.modelSelectorCardActive,
+                    ]}
+                    onPress={() => handleSelectLocalModel('gemma_3_1b')}>
+                    <View style={styles.modelSelectorTop}>
+                      <Text style={styles.modelSelectorName}>Gemma 3 1B</Text>
+                      {activeModel === 'gemma_3_1b' && (
+                        <Ionicons name="checkmark-circle" size={16} color={COLORS.primary} />
+                      )}
+                    </View>
+                    <Text style={styles.modelSelectorEngine}>MediaPipe GenAI • 529 MB</Text>
+                    <Text
+                      style={[
+                        styles.modelSelectorState,
+                        {color: gemmaStatus.ready ? COLORS.success : COLORS.warning},
+                      ]}>
+                      {gemmaStatus.ready ? 'Installed' : 'Not Installed'}
+                    </Text>
+                  </TouchableOpacity>
+
+                  <TouchableOpacity
+                    style={[
+                      styles.modelSelectorCard,
+                      activeModel === 'qwen_3_5_2b' && styles.modelSelectorCardActive,
+                    ]}
+                    onPress={() => handleSelectLocalModel('qwen_3_5_2b')}>
+                    <View style={styles.modelSelectorTop}>
+                      <Text style={styles.modelSelectorName}>Qwen 3.5 2B</Text>
+                      {activeModel === 'qwen_3_5_2b' && (
+                        <Ionicons name="checkmark-circle" size={16} color={COLORS.primary} />
+                      )}
+                    </View>
+                    <Text style={styles.modelSelectorEngine}>LiteRT-LM Engine • 1.02 GB</Text>
+                    <Text
+                      style={[
+                        styles.modelSelectorState,
+                        {color: qwenStatus.ready ? COLORS.success : COLORS.warning},
+                      ]}>
+                      {qwenStatus.ready ? 'Installed' : 'Not Installed'}
+                    </Text>
+                  </TouchableOpacity>
+                </View>
+              </View>
+
+              {/* 1. Gemma 3 1B Local (MediaPipe) */}
               <View style={styles.setupCard}>
                 <View style={styles.setupCardHead}>
                   <View style={styles.setupTitleRow}>
                     <Ionicons name="hardware-chip" size={18} color={COLORS.primary} />
-                    <Text style={styles.setupCardTitle}>Gemma 3 1B (Local Brain)</Text>
+                    <Text style={styles.setupCardTitle}>Gemma 3 1B (MediaPipe)</Text>
                   </View>
                   <View
                     style={[
@@ -998,22 +1136,119 @@ export const HomeScreen: React.FC = () => {
                   </View>
                 )}
 
-                <TouchableOpacity
-                  style={[styles.primaryModalBtn, downloadingGemma && {opacity: 0.6}]}
-                  onPress={handleDownloadGemma}
-                  disabled={downloadingGemma}>
-                  <Ionicons name="cloud-download-outline" size={17} color="#FFFFFF" />
-                  <Text style={styles.primaryModalBtnText}>
-                    {downloadingGemma
-                      ? 'Downloading Gemma 3 1B...'
-                      : gemmaStatus.ready
-                      ? 'Re-download Gemma 3 1B'
-                      : 'Download Gemma 3 1B (~529 MB)'}
-                  </Text>
-                </TouchableOpacity>
+                <View style={styles.modelActionRow}>
+                  <TouchableOpacity
+                    style={[
+                      styles.primaryModalBtn,
+                      {flex: 1},
+                      downloadingGemma && {opacity: 0.6},
+                    ]}
+                    onPress={handleDownloadGemma}
+                    disabled={downloadingGemma}>
+                    <Ionicons name="cloud-download-outline" size={17} color="#FFFFFF" />
+                    <Text style={styles.primaryModalBtnText}>
+                      {downloadingGemma
+                        ? 'Downloading Gemma 3 1B...'
+                        : gemmaStatus.ready
+                        ? 'Re-download Gemma'
+                        : 'Download Gemma 3 1B (~529 MB)'}
+                    </Text>
+                  </TouchableOpacity>
+                  {gemmaStatus.ready && (
+                    <TouchableOpacity
+                      style={[
+                        styles.deleteModelBtn,
+                        deletingModel === 'gemma' && {opacity: 0.5},
+                      ]}
+                      onPress={() => handleDeleteModel('gemma', 'Gemma 3 1B')}
+                      disabled={deletingModel === 'gemma' || downloadingGemma}>
+                      <Ionicons name="trash-outline" size={18} color={COLORS.danger} />
+                    </TouchableOpacity>
+                  )}
+                </View>
               </View>
 
-              {/* 2. Offline Vosk Voice Pack */}
+              {/* 2. Qwen 3.5 2B Local (LiteRT-LM) */}
+              <View style={styles.setupCard}>
+                <View style={styles.setupCardHead}>
+                  <View style={styles.setupTitleRow}>
+                    <Ionicons name="cube-outline" size={18} color={COLORS.violet} />
+                    <Text style={styles.setupCardTitle}>Qwen 3.5 2B (LiteRT-LM)</Text>
+                  </View>
+                  <View
+                    style={[
+                      styles.readyPill,
+                      qwenStatus.ready && styles.readyPillOk,
+                    ]}>
+                    <Text
+                      style={[
+                        styles.readyPillText,
+                        qwenStatus.ready && {color: COLORS.success},
+                      ]}>
+                      {qwenStatus.ready ? `Ready (${qwenStatus.sizeMb} MB)` : 'Not Installed'}
+                    </Text>
+                  </View>
+                </View>
+
+                <Text style={styles.inputLabel}>LiteRT-LM `.litertlm` Model URL</Text>
+                <TextInput
+                  style={styles.modalInput}
+                  value={qwenUrl}
+                  onChangeText={setQwenUrl}
+                  placeholder="https://...qwen35_2b_q4.litertlm"
+                  placeholderTextColor={COLORS.textMuted}
+                  autoCapitalize="none"
+                />
+
+                {downloadingQwen && qwenDlProgress && (
+                  <View style={styles.progressWrap}>
+                    <View style={styles.progressBarBg}>
+                      <View
+                        style={[
+                          styles.progressBarFill,
+                          {width: `${qwenDlProgress.percent}%`, backgroundColor: COLORS.violet},
+                        ]}
+                      />
+                    </View>
+                    <Text style={styles.progressLabel}>
+                      {qwenDlProgress.percent}% ({Math.round(qwenDlProgress.downloadedMb)} MB)
+                    </Text>
+                  </View>
+                )}
+
+                <View style={styles.modelActionRow}>
+                  <TouchableOpacity
+                    style={[
+                      styles.primaryModalBtn,
+                      {flex: 1, backgroundColor: '#6D28D9'},
+                      downloadingQwen && {opacity: 0.6},
+                    ]}
+                    onPress={handleDownloadQwen}
+                    disabled={downloadingQwen}>
+                    <Ionicons name="cloud-download-outline" size={17} color="#FFFFFF" />
+                    <Text style={styles.primaryModalBtnText}>
+                      {downloadingQwen
+                        ? 'Downloading Qwen 3.5 2B...'
+                        : qwenStatus.ready
+                        ? 'Re-download Qwen 3.5 2B'
+                        : 'Download Qwen 3.5 2B (~1.02 GB)'}
+                    </Text>
+                  </TouchableOpacity>
+                  {qwenStatus.ready && (
+                    <TouchableOpacity
+                      style={[
+                        styles.deleteModelBtn,
+                        deletingModel === 'qwen' && {opacity: 0.5},
+                      ]}
+                      onPress={() => handleDeleteModel('qwen', 'Qwen 3.5 2B')}
+                      disabled={deletingModel === 'qwen' || downloadingQwen}>
+                      <Ionicons name="trash-outline" size={18} color={COLORS.danger} />
+                    </TouchableOpacity>
+                  )}
+                </View>
+              </View>
+
+              {/* 3. Offline Vosk Voice Pack */}
               <View style={styles.setupCard}>
                 <View style={styles.setupCardHead}>
                   <View style={styles.setupTitleRow}>
@@ -1061,23 +1296,36 @@ export const HomeScreen: React.FC = () => {
                   </View>
                 )}
 
-                <TouchableOpacity
-                  style={[
-                    styles.primaryModalBtn,
-                    {backgroundColor: '#0E7490'},
-                    downloadingVosk && {opacity: 0.6},
-                  ]}
-                  onPress={handleDownloadVosk}
-                  disabled={downloadingVosk}>
-                  <Ionicons name="volume-high-outline" size={17} color="#FFFFFF" />
-                  <Text style={styles.primaryModalBtnText}>
-                    {downloadingVosk
-                      ? 'Installing Voice Engine...'
-                      : voskStatus.ready
-                      ? 'Re-install Offline Voice (~39 MB)'
-                      : 'Download Offline Voice (~39 MB)'}
-                  </Text>
-                </TouchableOpacity>
+                <View style={styles.modelActionRow}>
+                  <TouchableOpacity
+                    style={[
+                      styles.primaryModalBtn,
+                      {flex: 1, backgroundColor: '#0E7490'},
+                      downloadingVosk && {opacity: 0.6},
+                    ]}
+                    onPress={handleDownloadVosk}
+                    disabled={downloadingVosk}>
+                    <Ionicons name="volume-high-outline" size={17} color="#FFFFFF" />
+                    <Text style={styles.primaryModalBtnText}>
+                      {downloadingVosk
+                        ? 'Installing Voice Engine...'
+                        : voskStatus.ready
+                        ? 'Re-install Offline Voice'
+                        : 'Download Offline Voice (~39 MB)'}
+                    </Text>
+                  </TouchableOpacity>
+                  {voskStatus.ready && (
+                    <TouchableOpacity
+                      style={[
+                        styles.deleteModelBtn,
+                        deletingModel === 'vosk' && {opacity: 0.5},
+                      ]}
+                      onPress={() => handleDeleteModel('vosk', 'Offline Voice Pack')}
+                      disabled={deletingModel === 'vosk' || downloadingVosk}>
+                      <Ionicons name="trash-outline" size={18} color={COLORS.danger} />
+                    </TouchableOpacity>
+                  )}
+                </View>
               </View>
 
               {/* 3. Noise Environment & Optional Porcupine */}
@@ -1652,6 +1900,39 @@ const styles = StyleSheet.create({
     borderRadius: 12,
   },
   primaryModalBtnText: {color: '#FFFFFF', fontWeight: '700', fontSize: 13.5},
+  modelSelectorRow: {flexDirection: 'row', gap: 10, marginTop: 8},
+  modelSelectorCard: {
+    flex: 1,
+    backgroundColor: COLORS.surfaceAlt,
+    borderRadius: 14,
+    padding: 12,
+    borderWidth: 1,
+    borderColor: COLORS.border,
+  },
+  modelSelectorCardActive: {
+    backgroundColor: COLORS.primarySoft,
+    borderColor: COLORS.primary,
+  },
+  modelSelectorTop: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    marginBottom: 4,
+  },
+  modelSelectorName: {color: COLORS.textPrimary, fontWeight: '800', fontSize: 13.5},
+  modelSelectorEngine: {color: COLORS.textSecondary, fontSize: 11, marginBottom: 6},
+  modelSelectorState: {fontSize: 11, fontWeight: '700'},
+  modelActionRow: {flexDirection: 'row', alignItems: 'center', gap: 10},
+  deleteModelBtn: {
+    width: 44,
+    height: 44,
+    borderRadius: 12,
+    backgroundColor: COLORS.dangerSoft,
+    borderWidth: 1,
+    borderColor: 'rgba(239, 68, 68, 0.35)',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
 
   noiseGrid: {flexDirection: 'row', flexWrap: 'wrap', gap: 8, marginTop: 8},
   noiseChip: {

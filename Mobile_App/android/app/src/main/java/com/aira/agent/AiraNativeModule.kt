@@ -279,8 +279,23 @@ class AiraNativeModule(private val reactContext: ReactApplicationContext) :
 
     @ReactMethod
     fun setActiveLlmProvider(provider: String, promise: Promise) {
-        // Local-only mode: always Gemma 3 1B + local deterministic planner
-        promise.resolve("gemma_local")
+        val selected = LocalLlmRouter.selectActiveModel(reactContext, provider)
+        promise.resolve(selected)
+    }
+
+    @ReactMethod
+    fun getActiveLocalModel(promise: Promise) {
+        promise.resolve(LocalLlmRouter.activeModelId(reactContext))
+    }
+
+    @ReactMethod
+    fun setActiveLocalModel(modelId: String, promise: Promise) {
+        try {
+            val selected = LocalLlmRouter.selectActiveModel(reactContext, modelId)
+            promise.resolve(selected)
+        } catch (t: Throwable) {
+            promise.reject("MODEL_SELECT_ERROR", t.message, t)
+        }
     }
 
     @ReactMethod
@@ -336,6 +351,31 @@ class AiraNativeModule(private val reactContext: ReactApplicationContext) :
                 promise.resolve(result)
             } catch (t: Throwable) {
                 promise.reject("VOSK_DOWNLOAD_ERROR", t.message, t)
+            }
+        }.start()
+    }
+
+    @ReactMethod
+    fun deleteLocalVoiceModel(promise: Promise) {
+        Thread {
+            try {
+                val ok = LocalVoiceAsr.deleteModel(reactContext)
+                if (AiraVoiceService.isRunning) {
+                    val reloadIntent = android.content.Intent(reactContext, AiraVoiceService::class.java).apply {
+                        action = AiraVoiceService.ACTION_RELOAD_PIPELINE
+                    }
+                    reactContext.startService(reloadIntent)
+                }
+                val result = Arguments.createMap().apply {
+                    putBoolean("deleted", ok)
+                    putBoolean("ready", LocalVoiceAsr.isModelReady(reactContext))
+                    putDouble("sizeMb", LocalVoiceAsr.getModelSizeMb(reactContext).toDouble())
+                    putString("path", AiraConfigStore.getVoskModelDir(reactContext).absolutePath)
+                    putString("defaultUrl", AiraConfigStore.DEFAULT_VOSK_URL)
+                }
+                promise.resolve(result)
+            } catch (t: Throwable) {
+                promise.reject("VOSK_DELETE_ERROR", t.message, t)
             }
         }.start()
     }
@@ -405,6 +445,87 @@ class AiraNativeModule(private val reactContext: ReactApplicationContext) :
     }
 
     @ReactMethod
+    fun deleteGemmaModel(promise: Promise) {
+        Thread {
+            try {
+                val deleted = LocalGemmaEngine.deleteModel(reactContext)
+                val result = Arguments.createMap().apply {
+                    putBoolean("deleted", deleted)
+                    putBoolean("ready", LocalGemmaEngine.isModelReady(reactContext))
+                    putDouble("sizeMb", LocalGemmaEngine.getModelSizeMb(reactContext).toDouble())
+                    putString("path", AiraConfigStore.getGemmaModelPath(reactContext))
+                    putString("defaultUrl", AiraConfigStore.DEFAULT_GEMMA_URL)
+                }
+                promise.resolve(result)
+            } catch (t: Throwable) {
+                promise.reject("GEMMA_DELETE_ERROR", t.message, t)
+            }
+        }.start()
+    }
+
+    @ReactMethod
+    fun getQwenModelStatus(promise: Promise) {
+        val map = Arguments.createMap().apply {
+            putBoolean("ready", LocalQwenEngine.isModelReady(reactContext))
+            putDouble("sizeMb", LocalQwenEngine.getModelSizeMb(reactContext).toDouble())
+            putString("path", AiraConfigStore.getQwenModelPath(reactContext))
+            putString("defaultUrl", AiraConfigStore.DEFAULT_QWEN_URL)
+        }
+        promise.resolve(map)
+    }
+
+    @ReactMethod
+    fun downloadQwenModel(url: String, promise: Promise) {
+        val targetUrl = url.trim().ifEmpty { AiraConfigStore.DEFAULT_QWEN_URL }
+        Thread {
+            try {
+                val file = LocalQwenEngine.downloadModel(reactContext, targetUrl) { pct, dlMb, totalMb ->
+                    if (reactContext.hasActiveReactInstance()) {
+                        val evt = Arguments.createMap().apply {
+                            putInt("percent", pct)
+                            putDouble("downloadedMb", dlMb.toDouble())
+                            putDouble("totalMb", totalMb.toDouble())
+                        }
+                        reactContext
+                            .getJSModule(DeviceEventManagerModule.RCTDeviceEventEmitter::class.java)
+                            .emit("AiraQwenDownloadProgress", evt)
+                    }
+                }
+                // Auto-select Qwen 3.5 2B once freshly downloaded
+                LocalLlmRouter.selectActiveModel(reactContext, AiraConfigStore.MODEL_QWEN_3_5_2B)
+                val result = Arguments.createMap().apply {
+                    putBoolean("ready", true)
+                    putDouble("sizeMb", (file.length() / (1024L * 1024L)).toDouble())
+                    putString("path", file.absolutePath)
+                    putString("defaultUrl", AiraConfigStore.DEFAULT_QWEN_URL)
+                }
+                promise.resolve(result)
+            } catch (t: Throwable) {
+                promise.reject("QWEN_DL_ERROR", t.message, t)
+            }
+        }.start()
+    }
+
+    @ReactMethod
+    fun deleteQwenModel(promise: Promise) {
+        Thread {
+            try {
+                val deleted = LocalQwenEngine.deleteModel(reactContext)
+                val result = Arguments.createMap().apply {
+                    putBoolean("deleted", deleted)
+                    putBoolean("ready", LocalQwenEngine.isModelReady(reactContext))
+                    putDouble("sizeMb", LocalQwenEngine.getModelSizeMb(reactContext).toDouble())
+                    putString("path", AiraConfigStore.getQwenModelPath(reactContext))
+                    putString("defaultUrl", AiraConfigStore.DEFAULT_QWEN_URL)
+                }
+                promise.resolve(result)
+            } catch (t: Throwable) {
+                promise.reject("QWEN_DELETE_ERROR", t.message, t)
+            }
+        }.start()
+    }
+
+    @ReactMethod
     fun getBenchmarkMetrics(promise: Promise) {
         try {
             val summary = LatencyTracker.toSummaryJson()
@@ -415,11 +536,13 @@ class AiraNativeModule(private val reactContext: ReactApplicationContext) :
                 putDouble("avgTtsFirstAudioMs", summary.optLong("avgTtsFirstAudioMs", 0L).toDouble())
                 putDouble("avgActionMs", summary.optLong("avgActionMs", 0L).toDouble())
                 putDouble("avgTotalMs", summary.optLong("avgTotalMs", 0L).toDouble())
-                putString("lastProvider", summary.optString("lastProvider", "gemma_local"))
+                putString("lastProvider", summary.optString("lastProvider", LocalLlmRouter.activeModelId(reactContext)))
                 putBoolean("lastEscalated", summary.optBoolean("lastEscalated", false))
                 putString("noiseEnvironment", AiraConfigStore.getNoiseEnvironment(reactContext))
                 putBoolean("hasPicovoiceKey", AiraConfigStore.getPicovoiceAccessKey(reactContext).isNotBlank())
                 putBoolean("gemmaReady", LocalGemmaEngine.isModelReady(reactContext))
+                putBoolean("qwenReady", LocalQwenEngine.isModelReady(reactContext))
+                putString("activeLocalModel", LocalLlmRouter.activeModelId(reactContext))
                 putBoolean("voskReady", LocalVoiceAsr.isModelReady(reactContext))
             }
             promise.resolve(map)

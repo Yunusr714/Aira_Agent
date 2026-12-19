@@ -77,18 +77,15 @@ dependencies {
     implementation("com.github.gkonovalov.android-vad:webrtc:2.0.10")
     implementation("com.github.rizukirr:audx-android:1.1.2")
 
-    // Phase 4: Local-Only Gemma 3 1B LLM inference via MediaPipe GenAI
+    // Phase 4: Local-Only LLM Engines (Gemma 3 1B via MediaPipe + Qwen 3.5 2B via LiteRT-LM 0.19.1 Java-21 bytecode)
     implementation("com.google.mediapipe:tasks-genai:0.10.35")
+    implementation("com.google.ai.edge.litertlm:litertlm-android:0.19.1")
 }
 
 configurations.all {
     resolutionStrategy {
         force("androidx.core:core:1.15.0")
         force("androidx.core:core-ktx:1.15.0")
-        force("org.jetbrains.kotlin:kotlin-stdlib:1.9.24")
-        force("org.jetbrains.kotlin:kotlin-stdlib-jdk7:1.9.24")
-        force("org.jetbrains.kotlin:kotlin-stdlib-jdk8:1.9.24")
-        force("org.jetbrains.kotlin:kotlin-stdlib-common:1.9.24")
         force("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
         force("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.8.1")
         force("org.jetbrains.kotlinx:kotlinx-coroutines-core-jvm:1.8.1")
