@@ -261,6 +261,7 @@ object LocalLlmRouter {
     ): String = buildString {
         append("You control an Android screen using UI_TREE ids. Output ONE tiny JSON object only.\n")
         append("Keys: {\"action\":\"tap|type|scroll|open_app|open_uri|confirm_required|done\",\"target_id\":int|null,\"text_input\":str|null,\"package_name\":str|null,\"submit\":bool,\"spoken_response\":str}\n")
+        append("Rules: Use exact [id] from UI_TREE. NEVER return action=\"done\" until you actually tapped/typed to finish CMD. Keep spoken_response strictly about CMD.\n")
         append("Example tap Search button [4]: {\"action\":\"tap\",\"target_id\":4,\"spoken_response\":\"Tapping search.\"}\n")
         append("Example type 'ndd' into [7]: {\"action\":\"type\",\"target_id\":7,\"text_input\":\"ndd\",\"submit\":true,\"spoken_response\":\"Entering destination.\"}\n")
         if (permLimit > 0 && permittedAppsCsv.isNotBlank()) {

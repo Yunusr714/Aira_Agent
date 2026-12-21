@@ -182,8 +182,10 @@ class AgentLoopRunner(
         var stepIdx = 0
         var lastActionSignature = ""
         var repeatedCount = 0
+        var prematureDoneRetries = 0
         var totalLlmMs = 0L
         var totalActionMs = 0L
+        val needsContext = hasContextReference(effectiveCommand)
 
         while (AiraVoiceService.isRunning && stepIdx < 10) {
             stepIdx++
@@ -192,6 +194,22 @@ class AgentLoopRunner(
             val currentPkg = tree?.currentPackage.orEmpty()
             val nodesJson = tree?.nodesJson ?: JSONArray()
             val compactTree = tree?.compactInteractiveText?.ifBlank { tree.compactText }.orEmpty()
+
+            // Deterministic fast-path for common in-app UI tasks (e.g. WhatsApp top/named chat, YouTube first video)
+            if (a11y != null && nodesJson.length() > 0 && history.length() == 0) {
+                val shortcutOutcome = tryDeterministicUiShortcut(
+                    command = effectiveCommand,
+                    currentPkg = currentPkg,
+                    nodesJson = nodesJson,
+                    a11y = a11y,
+                    isChat = isChat,
+                    asrLatencyMs = asrLatencyMs,
+                    turnStartMs = turnStartMs,
+                )
+                if (shortcutOutcome != null) {
+                    return shortcutOutcome
+                }
+            }
 
             onStatusUpdate(
                 "processing",
@@ -207,8 +225,8 @@ class AgentLoopRunner(
                 compactUiTree = compactTree,
                 permittedAppsCsv = permittedCsv,
                 historySummary = history.toString(),
-                memorySummary = localTaskMemory.joinToString(" | "),
-                chatSummary = formatRecentChat(),
+                memorySummary = if (needsContext) localTaskMemory.joinToString(" | ") else "",
+                chatSummary = if (needsContext) formatRecentChat() else "",
                 confirmed = userConfirmed,
                 stepIdx = stepIdx,
             )
@@ -285,6 +303,17 @@ class AgentLoopRunner(
             }
 
             if (action == "done") {
+                if (history.length() == 0 && prematureDoneRetries < 1 && isActionCommand(effectiveCommand) && nodesJson.length() > 0) {
+                    prematureDoneRetries++
+                    history.put(
+                        JSONObject().apply {
+                            put("step", stepIdx)
+                            put("action", "ignored_premature_done")
+                            put("result", "You have not tapped or typed anything yet. Pick a target_id from UI_TREE to complete: $effectiveCommand")
+                        },
+                    )
+                    continue
+                }
                 val finalReply = spoken.ifBlank { "Done." }
                 recordTurn(command, finalReply)
                 recordTaskMemory(command, finalReply)
@@ -824,9 +853,10 @@ class AgentLoopRunner(
         val low = command.trim().lowercase()
         val appActionKeywords = listOf(
             "open ", "launch ", "start ", "tap ", "click ", "press ", "scroll ",
-            "type ", "send ", "draft ", "compose ", "gmail", "email", "whatsapp",
+            "type ", "send ", "draft ", "compose ", "play ", "watch ", "listen ",
+            "search ", "find ", "select ", "gmail", "email", "whatsapp",
             "youtube", "camera", "maps", "alarm", "timer", "phone", "call ", "screen",
-            "battery", "time", "date", "message ", "confirmtkt",
+            "battery", "time", "date", "message ", "confirmtkt", "this ", "chat",
         )
         if (appActionKeywords.any { low.contains(it) }) {
             return false
@@ -836,9 +866,178 @@ class AgentLoopRunner(
             "why is ", "why do ", "why does ", "why did ", "how does ", "how do ",
             "how is ", "how can ", "how to ", "when did ", "when was ", "where is ",
             "explain ", "tell me about ", "define ", "difference between ",
-            "expand ", "write a ", "give me ", "summarize ", "can you explain",
+            "give me ", "can you explain",
         )
         return low.endsWith("?") || questionStarters.any { low.startsWith(it) }
+    }
+
+    private fun hasContextReference(command: String): Boolean {
+        val low = command.trim().lowercase()
+        return Regex("\\b(it|that|there|again|same|them|him|her|previous|last)\\b").containsMatchIn(low)
+    }
+
+    private fun isActionCommand(command: String): Boolean {
+        val low = command.trim().lowercase()
+        return Regex("\\b(open|play|tap|click|press|select|type|search|send|scroll|reply|watch|listen|call|message|dial)\\b")
+            .containsMatchIn(low)
+    }
+
+    private suspend fun tryDeterministicUiShortcut(
+        command: String,
+        currentPkg: String,
+        nodesJson: JSONArray,
+        a11y: AiraAccessibilityService,
+        isChat: Boolean,
+        asrLatencyMs: Long,
+        turnStartMs: Long,
+    ): ExecutionOutcome? {
+        fun emitChat(type: String, text: String, meta: JSONObject? = null) {
+            if (isChat) onChatEvent(type, text, meta)
+        }
+
+        fun speakVoice(text: String) {
+            if (!isChat) onSpeak(text)
+        }
+
+        val low = command.trim().lowercase()
+
+        // 1. WhatsApp: "open top chat" / "open first chat" / "open chat with <name>"
+        if (currentPkg == "com.whatsapp" || currentPkg == "com.whatsapp.w4b") {
+            val wantsTopChat = Regex("\\b(?:top|first|latest|recent)\\s+(?:chat|conversation|message)\\b").containsMatchIn(low)
+            val namedChatMatch = Regex("(?:open|tap|click|select)\\s+(?:the\\s+)?(?:chat|conversation)\\s+(?:with\\s+)?([a-z0-9 ._'-]+)$").find(low)
+            val targetContact = if (!wantsTopChat) namedChatMatch?.groupValues?.get(1)?.trim().orEmpty() else ""
+
+            if (wantsTopChat || targetContact.isNotBlank()) {
+                var bestId: Int? = null
+                var bestLabel = ""
+                var fallbackRowId: Int? = null
+                var fallbackRowLabel = ""
+
+                for (i in 0 until nodesJson.length()) {
+                    val obj = nodesJson.optJSONObject(i) ?: continue
+                    if (!obj.optBoolean("clickable", false)) continue
+                    val resId = obj.optString("res_id").lowercase()
+                    val text = obj.optString("text").trim()
+                    val desc = obj.optString("desc").trim()
+                    val label = text.ifBlank { desc }
+                    val bounds = obj.optJSONObject("bounds")
+                    val top = bounds?.optInt("top", 0) ?: 0
+                    val bottom = bounds?.optInt("bottom", 0) ?: 0
+
+                    // Skip top app bar, tabs, search bar, and bottom navigation / FAB
+                    val isChatRowRes = resId.contains("contact_row_container") ||
+                        resId.contains("conversations_row") ||
+                        resId.contains("row_chat")
+                    val isLikelyListRow = top >= 320 && bottom > top && (bottom - top) >= 90 && label.isNotBlank() &&
+                        !label.equals("Archived", ignoreCase = true) &&
+                        !label.equals("All", ignoreCase = true) &&
+                        !label.equals("Unread", ignoreCase = true) &&
+                        !label.equals("Favorites", ignoreCase = true) &&
+                        !label.equals("Groups", ignoreCase = true) &&
+                        !resId.contains("fab") && !resId.contains("tab") && !resId.contains("search")
+
+                    if (isChatRowRes || isLikelyListRow) {
+                        val id = obj.optInt("id", -1)
+                        if (id < 0) continue
+                        if (fallbackRowId == null) {
+                            fallbackRowId = id
+                            fallbackRowLabel = label
+                        }
+                        if (targetContact.isNotBlank() && label.lowercase().contains(targetContact)) {
+                            bestId = id
+                            bestLabel = label
+                            break
+                        }
+                        if (wantsTopChat) {
+                            bestId = id
+                            bestLabel = label
+                            break
+                        }
+                    }
+                }
+
+                val tapId = bestId ?: if (wantsTopChat) fallbackRowId else null
+                val tapLabel = if (bestId != null) bestLabel else fallbackRowLabel
+                if (tapId != null && a11y.tapNode(tapId)) {
+                    delay(650L)
+                    val shortName = tapLabel.split(" ").take(2).joinToString(" ").ifBlank { "top chat" }
+                    val reply = "Opened $shortName in WhatsApp."
+                    recordTurn(command, reply)
+                    recordTaskMemory(command, reply)
+                    onStatusUpdate("speaking", reply, null)
+                    emitChat("assistant", reply)
+                    speakVoice(reply)
+                    LatencyTracker.record(
+                        TurnLatencySample(
+                            asrMs = asrLatencyMs,
+                            llmMs = 0L,
+                            ttsFirstAudioMs = System.currentTimeMillis() - turnStartMs,
+                            actionMs = System.currentTimeMillis() - turnStartMs,
+                            totalMs = System.currentTimeMillis() - turnStartMs,
+                            provider = "whatsapp_ui_shortcut",
+                            escalated = false,
+                        ),
+                    )
+                    return ExecutionOutcome(reply, true)
+                }
+            }
+        }
+
+        // 2. YouTube: "play/open first video/result"
+        if (currentPkg == "com.google.android.youtube" &&
+            Regex("\\b(?:play|open|tap|click)\\s+(?:the\\s+)?(?:first|top)\\s+(?:video|song|result)\\b").containsMatchIn(low)
+        ) {
+            if (tapFirstYouTubeVideo(a11y, nodesJson)) {
+                val reply = "Playing the top video on YouTube."
+                recordTurn(command, reply)
+                recordTaskMemory(command, reply)
+                onStatusUpdate("speaking", reply, null)
+                emitChat("assistant", reply)
+                speakVoice(reply)
+                return ExecutionOutcome(reply, true)
+            }
+        }
+
+        return null
+    }
+
+    private suspend fun tapFirstYouTubeVideo(
+        a11y: AiraAccessibilityService,
+        initialNodes: JSONArray,
+    ): Boolean {
+        var nodes = initialNodes
+        for (attempt in 0..2) {
+            for (i in 0 until nodes.length()) {
+                val obj = nodes.optJSONObject(i) ?: continue
+                if (!obj.optBoolean("clickable", false)) continue
+                val text = obj.optString("text").trim()
+                val desc = obj.optString("desc").trim()
+                val resId = obj.optString("res_id").lowercase()
+                val label = (text.ifBlank { desc }).lowercase()
+                val bounds = obj.optJSONObject("bounds")
+                val top = bounds?.optInt("top", 0) ?: 0
+                val bottom = bounds?.optInt("bottom", 0) ?: 0
+
+                // Skip top toolbar, search bar, filter chips, Shorts shelf buttons, and bottom nav
+                if (top < 320 || (bottom - top) < 120) continue
+                if (resId.contains("search") || resId.contains("chip") || resId.contains("tab") ||
+                    resId.contains("menu") || resId.contains("voice") || resId.contains("filter")
+                ) continue
+                if (label.isBlank() || label in setOf("all", "shorts", "videos", "unwatched", "watched", "recently uploaded", "live", "home", "subscriptions", "you")) {
+                    continue
+                }
+                val id = obj.optInt("id", -1)
+                if (id >= 0 && a11y.tapNode(id)) {
+                    delay(700L)
+                    return true
+                }
+            }
+            if (attempt < 2) {
+                delay(650L)
+                nodes = a11y.captureUiTree().nodesJson
+            }
+        }
+        return false
     }
 
     private data class TargetAppPrep(
@@ -873,9 +1072,12 @@ class AgentLoopRunner(
 
         val low = command.trim().lowercase()
 
-        // Fast YouTube intent ("open youtube and play/search ...")
-        val ytMatch = Regex("^(?:open\\s+youtube\\s+(?:and\\s+)?(?:play|search(?:\\s+for)?)\\s+|play\\s+.+\\s+on\\s+youtube|search\\s+youtube\\s+for\\s+)(.+)$", RegexOption.IGNORE_CASE).find(command.trim())
-        if (ytMatch != null && low.contains("youtube")) {
+        // Fast YouTube intent ("open youtube and play/search ...", "play <song> on youtube")
+        val ytPlayOrSearch = Regex(
+            "^(?:open\\s+youtube\\s+(?:and\\s+)?(play|watch|listen(?:\\s+to)?|search(?:\\s+for)?)\\s+(.+)|play\\s+(.+?)\\s+on\\s+youtube|search\\s+youtube\\s+for\\s+(.+))$",
+            RegexOption.IGNORE_CASE,
+        ).find(command.trim())
+        if (ytPlayOrSearch != null && low.contains("youtube")) {
             val ytPkg = "com.google.android.youtube"
             if (allowedSet.isNotEmpty() && ytPkg !in allowedSet) {
                 val msg = "YouTube is not permitted. Enable YouTube in the Permissions screen."
@@ -887,11 +1089,39 @@ class AgentLoopRunner(
                 onStatusUpdate("speaking", msg, null); emitChat("assistant", msg); speakVoice(msg)
                 return TargetAppPrep(outcome = ExecutionOutcome(msg, false))
             }
-            val query = ytMatch.groupValues[1].trim()
+            val verb = ytPlayOrSearch.groupValues[1].lowercase()
+            val query = ytPlayOrSearch.groupValues[2].ifBlank {
+                ytPlayOrSearch.groupValues[3]
+            }.ifBlank {
+                ytPlayOrSearch.groupValues[4]
+            }.trim()
+            val wantsPlay = verb.startsWith("play") || verb.startsWith("watch") || verb.startsWith("listen") ||
+                ytPlayOrSearch.groupValues[3].isNotBlank()
+
             val ytUri = "https://www.youtube.com/results?search_query=${Uri.encode(query)}"
-            emitChat("step", "Opening YouTube for \"$query\"...")
+            emitChat("step", if (wantsPlay) "Searching YouTube to play \"$query\"..." else "Opening YouTube for \"$query\"...")
             if (AppIntentToolbox.executeUri(context, ytUri, ytPkg)) {
-                val reply = "Opened YouTube results for $query."
+                if (!wantsPlay) {
+                    val reply = "Opened YouTube results for $query."
+                    recordTurn(command, reply)
+                    onStatusUpdate("speaking", reply, null); emitChat("assistant", reply); speakVoice(reply)
+                    return TargetAppPrep(outcome = ExecutionOutcome(reply, true))
+                }
+                val a11y = AiraAccessibilityService.instance
+                if (a11y != null) {
+                    delay(1700L)
+                    val ytTree = a11y.captureUiTree()
+                    if (tapFirstYouTubeVideo(a11y, ytTree.nodesJson)) {
+                        val reply = "Playing $query on YouTube."
+                        recordTurn(command, reply)
+                        recordTaskMemory(command, reply)
+                        onStatusUpdate("speaking", reply, null); emitChat("assistant", reply); speakVoice(reply)
+                        return TargetAppPrep(outcome = ExecutionOutcome(reply, true))
+                    }
+                    // Fallback to UI-Tree agent loop inside YouTube if deterministic video card tap missed
+                    return TargetAppPrep(remainingSubtask = "tap and play the first video result for $query")
+                }
+                val reply = "Opened YouTube search for $query. Enable Accessibility Service so I can tap play automatically."
                 recordTurn(command, reply)
                 onStatusUpdate("speaking", reply, null); emitChat("assistant", reply); speakVoice(reply)
                 return TargetAppPrep(outcome = ExecutionOutcome(reply, true))

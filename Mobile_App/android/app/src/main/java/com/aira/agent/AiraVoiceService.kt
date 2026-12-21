@@ -10,11 +10,15 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.os.Build
+import android.os.Bundle
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
 import android.os.SystemClock
+import android.speech.RecognitionListener
+import android.speech.RecognizerIntent
+import android.speech.SpeechRecognizer
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import androidx.core.app.NotificationCompat
@@ -57,6 +61,7 @@ class AiraVoiceService : Service(), TextToSpeech.OnInitListener {
         const val ACTION_CONFIRM = "com.aira.agent.ACTION_CONFIRM"
         const val ACTION_STOP_TASK = "com.aira.agent.ACTION_STOP_TASK"
         const val ACTION_RELOAD_PIPELINE = "com.aira.agent.ACTION_RELOAD_PIPELINE"
+        const val ACTION_ASSIST_TRIGGER = "com.aira.agent.ACTION_ASSIST_TRIGGER"
         const val EXTRA_COMMAND = "extra_command"
         const val EXTRA_CONFIRMED = "extra_confirmed"
         const val EXTRA_SOURCE = "extra_source"
@@ -99,6 +104,10 @@ class AiraVoiceService : Service(), TextToSpeech.OnInitListener {
         private val FILLER_NOISE_WORDS = setOf(
             "the", "a", "an", "uh", "um", "oh", "hmm", "erm", "ah", "huh",
             "mmm", "you", "it", "is", "to", "in", "of", "and", "or", "so", "mm",
+            "yeah", "yep", "uhh", "umm", "hm",
+        )
+        private val FILLER_PHRASES = setOf(
+            "uh huh", "mm hmm", "you know", "i mean", "oh no", "the the",
         )
     }
 
@@ -124,6 +133,11 @@ class AiraVoiceService : Service(), TextToSpeech.OnInitListener {
 
     @Volatile
     private var commandJob: Job? = null
+
+    @Volatile
+    private var nativeAsrActive = false
+
+    private var nativeRecognizer: SpeechRecognizer? = null
 
     private lateinit var runner: AgentLoopRunner
     private lateinit var overlay: AiraOverlayManager
@@ -251,6 +265,10 @@ class AiraVoiceService : Service(), TextToSpeech.OnInitListener {
             }
             ACTION_STOP_TASK -> stopActiveInteraction()
             ACTION_RELOAD_PIPELINE -> voiceCapture.reloadConfig()
+            ACTION_ASSIST_TRIGGER -> {
+                AiraConfigStore.setAssistantEnabled(this, true)
+                handleSpontaneousWake()
+            }
         }
         return START_STICKY
     }
@@ -279,6 +297,7 @@ class AiraVoiceService : Service(), TextToSpeech.OnInitListener {
         lastUtteranceId = null
         commandJob?.cancel()
         mainHandler.removeCallbacksAndMessages(null)
+        destroyNativeRecognizerOnMain()
         voiceCapture.stop()
         LocalLlmRouter.releaseAll()
         overlay.hide()
@@ -321,6 +340,137 @@ class AiraVoiceService : Service(), TextToSpeech.OnInitListener {
         activeConversationUntil = SystemClock.elapsedRealtime() + ACTIVE_WINDOW_MS
         scheduleConversationTimeout()
         transitionPhase(AssistantPhase.ACTIVE_LISTEN, "Listening...", showOverlay = true)
+        if (SpeechRecognizer.isRecognitionAvailable(this)) {
+            startNativeSpeechCommand()
+        }
+    }
+
+    private fun destroyNativeRecognizerOnMain() {
+        nativeAsrActive = false
+        val runnable = Runnable {
+            try {
+                nativeRecognizer?.cancel()
+                nativeRecognizer?.destroy()
+            } catch (_: Throwable) {
+            }
+            nativeRecognizer = null
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            runnable.run()
+        } else {
+            mainHandler.post(runnable)
+        }
+    }
+
+    private fun resumeWakeListener() {
+        if (!isRunning) return
+        if (AiraConfigStore.isAssistantEnabled(this)) {
+            voiceCapture.setMode(CaptureMode.STANDBY_WAKE)
+            voiceCapture.start()
+            transitionPhase(
+                AssistantPhase.LISTENING_WAKE,
+                "Listening silently for \"Hey AIRA\"...",
+                showOverlay = false,
+            )
+        } else {
+            voiceCapture.setMode(CaptureMode.PAUSED)
+            transitionPhase(
+                AssistantPhase.IDLE,
+                "AIRA Local Agent Ready",
+                showOverlay = false,
+            )
+        }
+    }
+
+    private fun startNativeSpeechCommand() {
+        if (!isRunning || nativeAsrActive) return
+        nativeAsrActive = true
+        serviceScope.launch {
+            voiceCapture.stopAndAwait()
+            if (!isRunning || !nativeAsrActive) return@launch
+            mainHandler.post {
+                if (!isRunning || !nativeAsrActive) return@post
+                try {
+                    nativeRecognizer?.destroy()
+                    val rec = SpeechRecognizer.createSpeechRecognizer(this@AiraVoiceService)
+                    nativeRecognizer = rec
+                    rec.setRecognitionListener(object : RecognitionListener {
+                        override fun onReadyForSpeech(params: Bundle?) {}
+                        override fun onBeginningOfSpeech() {}
+                        override fun onRmsChanged(rmsdB: Float) {
+                            val norm = ((rmsdB + 2f) / 12f).coerceIn(0.05f, 1f)
+                            if (phase == AssistantPhase.ACTIVE_LISTEN || phase == AssistantPhase.AWAITING_CONFIRM) {
+                                overlay.updateAudioLevel(norm)
+                            }
+                        }
+                        override fun onBufferReceived(buffer: ByteArray?) {}
+                        override fun onEndOfSpeech() {}
+
+                        override fun onPartialResults(partialResults: Bundle?) {
+                            val partial = partialResults
+                                ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                                ?.firstOrNull()
+                                ?.trim()
+                                .orEmpty()
+                            if (partial.isNotEmpty() && isRunning &&
+                                (phase == AssistantPhase.ACTIVE_LISTEN || phase == AssistantPhase.AWAITING_CONFIRM)
+                            ) {
+                                overlay.show(phase.wireState, partial, 0L)
+                            }
+                        }
+
+                        override fun onResults(results: Bundle?) {
+                            val text = results
+                                ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                                ?.firstOrNull()
+                                ?.trim()
+                                .orEmpty()
+                            destroyNativeRecognizerOnMain()
+                            serviceScope.launch {
+                                if (text.isNotBlank()) {
+                                    handleLocalCapturedSpeech(text, null)
+                                } else {
+                                    resumeWakeListener()
+                                }
+                            }
+                        }
+
+                        override fun onError(error: Int) {
+                            android.util.Log.w("AIRA_VOICE", "SpeechRecognizer error=$error")
+                            destroyNativeRecognizerOnMain()
+                            if (!isRunning) return
+                            if (error == SpeechRecognizer.ERROR_NO_MATCH ||
+                                error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT
+                            ) {
+                                activeConversationUntil = 0L
+                                resumeWakeListener()
+                            } else {
+                                // Fallback to Vosk active stream if SpeechRecognizer is unavailable
+                                voiceCapture.setMode(CaptureMode.ACTIVE_STREAM)
+                                voiceCapture.start()
+                            }
+                        }
+
+                        override fun onEvent(eventType: Int, params: Bundle?) {}
+                    })
+
+                    val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                        putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                        putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+                        putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
+                        putExtra(RecognizerIntent.EXTRA_LANGUAGE, Locale.getDefault().toLanguageTag())
+                        putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1500L)
+                        putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 1200L)
+                    }
+                    rec.startListening(intent)
+                } catch (t: Throwable) {
+                    android.util.Log.w("AIRA_VOICE", "SpeechRecognizer start failed: ${t.message}")
+                    destroyNativeRecognizerOnMain()
+                    voiceCapture.setMode(CaptureMode.ACTIVE_STREAM)
+                    voiceCapture.start()
+                }
+            }
+        }
     }
 
     private fun wakeDeviceIfLocked() {
@@ -340,33 +490,29 @@ class AiraVoiceService : Service(), TextToSpeech.OnInitListener {
         mainHandler.postDelayed({
             if (!isRunning || lastUtteranceId != null) return@postDelayed
             if (phase == AssistantPhase.AWAITING_CONFIRM) {
-                voiceCapture.setMode(CaptureMode.ACTIVE_STREAM)
                 transitionPhase(
                     AssistantPhase.AWAITING_CONFIRM,
                     pendingConfirmationPrompt ?: "Say Yes or Cancel",
                     pendingConfirmationPrompt,
                     showOverlay = true,
                 )
+                if (SpeechRecognizer.isRecognitionAvailable(this)) {
+                    startNativeSpeechCommand()
+                } else {
+                    voiceCapture.setMode(CaptureMode.ACTIVE_STREAM)
+                    voiceCapture.start()
+                }
             } else if (SystemClock.elapsedRealtime() < activeConversationUntil) {
-                voiceCapture.setMode(CaptureMode.ACTIVE_STREAM)
                 transitionPhase(AssistantPhase.ACTIVE_LISTEN, "Listening...", showOverlay = true)
                 scheduleConversationTimeout()
-            } else if (commandJob?.isActive != true) {
-                if (AiraConfigStore.isAssistantEnabled(this)) {
-                    voiceCapture.setMode(CaptureMode.STANDBY_WAKE)
-                    transitionPhase(
-                        AssistantPhase.LISTENING_WAKE,
-                        "Listening silently for \"Hey AIRA\"...",
-                        showOverlay = false,
-                    )
+                if (SpeechRecognizer.isRecognitionAvailable(this)) {
+                    startNativeSpeechCommand()
                 } else {
-                    voiceCapture.setMode(CaptureMode.PAUSED)
-                    transitionPhase(
-                        AssistantPhase.IDLE,
-                        "AIRA Local Agent Ready",
-                        showOverlay = false,
-                    )
+                    voiceCapture.setMode(CaptureMode.ACTIVE_STREAM)
+                    voiceCapture.start()
                 }
+            } else if (commandJob?.isActive != true) {
+                resumeWakeListener()
             }
         }, ECHO_TAIL_GUARD_MS)
     }
@@ -386,6 +532,7 @@ class AiraVoiceService : Service(), TextToSpeech.OnInitListener {
         lastUtteranceId = null
         activeConversationUntil = 0L
         mainHandler.removeCallbacks(endConvoRunnable)
+        destroyNativeRecognizerOnMain()
         runner.cancelActiveTask()
         commandJob?.cancel()
         commandJob = null
@@ -398,12 +545,7 @@ class AiraVoiceService : Service(), TextToSpeech.OnInitListener {
             } catch (_: Exception) {
             }
         }
-        voiceCapture.setMode(CaptureMode.STANDBY_WAKE)
-        transitionPhase(
-            AssistantPhase.LISTENING_WAKE,
-            "Listening silently for \"Hey AIRA\"...",
-            showOverlay = false,
-        )
+        resumeWakeListener()
     }
 
     private fun speakStreamingClauses(text: String) {
@@ -515,8 +657,10 @@ class AiraVoiceService : Service(), TextToSpeech.OnInitListener {
     private fun isNoiseArtifact(text: String): Boolean {
         val trimmed = text.trim().lowercase(Locale.getDefault())
         if (trimmed.length < 3 || trimmed.count { it.isLetterOrDigit() } < 2) return true
+        if (trimmed in FILLER_PHRASES) return true
         val words = trimmed.split(Regex("\\s+")).filter { it.isNotBlank() }
         if (words.size == 1 && words[0] in FILLER_NOISE_WORDS) return true
+        if (words.all { it in FILLER_NOISE_WORDS }) return true
         return false
     }
 
@@ -563,25 +707,16 @@ class AiraVoiceService : Service(), TextToSpeech.OnInitListener {
 
                 if (isActive && lastUtteranceId == null && phase != AssistantPhase.AWAITING_CONFIRM) {
                     if (isVoice && outcome.continueConversation) {
-                        voiceCapture.setMode(CaptureMode.ACTIVE_STREAM)
                         transitionPhase(AssistantPhase.ACTIVE_LISTEN, "Listening...", showOverlay = true)
                         scheduleConversationTimeout()
-                    } else {
-                        if (AiraConfigStore.isAssistantEnabled(this@AiraVoiceService)) {
-                            voiceCapture.setMode(CaptureMode.STANDBY_WAKE)
-                            transitionPhase(
-                                AssistantPhase.LISTENING_WAKE,
-                                "Listening silently for \"Hey AIRA\"...",
-                                showOverlay = false,
-                            )
+                        if (SpeechRecognizer.isRecognitionAvailable(this@AiraVoiceService)) {
+                            startNativeSpeechCommand()
                         } else {
-                            voiceCapture.setMode(CaptureMode.PAUSED)
-                            transitionPhase(
-                                AssistantPhase.IDLE,
-                                "AIRA Local Agent Ready",
-                                showOverlay = false,
-                            )
+                            voiceCapture.setMode(CaptureMode.ACTIVE_STREAM)
+                            voiceCapture.start()
                         }
+                    } else {
+                        resumeWakeListener()
                     }
                 }
             }

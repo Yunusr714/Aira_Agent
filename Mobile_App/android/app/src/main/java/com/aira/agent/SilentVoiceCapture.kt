@@ -12,6 +12,7 @@ import android.util.Log
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
@@ -42,11 +43,11 @@ class SilentVoiceCapture(
     companion object {
         private const val SAMPLE_RATE = AudioPipelineProcessor.SAMPLE_RATE
         private const val FRAME_SAMPLES = AudioPipelineProcessor.FRAME_SAMPLES // 512 (32 ms)
-        private const val PRE_ROLL_FRAMES = 22 // ~704 ms pre-roll
+        private const val PRE_ROLL_FRAMES = 24 // ~768 ms pre-roll
         private const val ONSET_FRAMES = 3 // ~96 ms speech onset
         private const val BARGE_IN_ONSET_FRAMES = 7 // ~224 ms near-field speech for barge-in
-        private const val END_SILENCE_FRAMES = 22 // ~704 ms pause ends turn cleanly
-        private const val MAX_RECORD_FRAMES = 320 // ~10.2 s max clip
+        private const val END_SILENCE_FRAMES = 34 // ~1.09 s pause ends turn without cutting mid-command
+        private const val MAX_RECORD_FRAMES = 360 // ~11.5 s max clip
         private const val MIN_CLIP_FRAMES = 8 // ~256 ms min clip
         private const val TAG = "AIRA_VOICE"
     }
@@ -236,7 +237,8 @@ class SilentVoiceCapture(
                             localAsr.startCommand()
                             onWakeTriggered()
                             inSpeech = true
-                            consecutiveSilence = 0
+                            // Give a brief grace window after wake trigger so "Hey AIRA ... <pause> <command>" isn't cut off
+                            consecutiveSilence = -14
                             voicedCount = ONSET_FRAMES
                             capturedFrames.clear()
                             // Feed brief post-wake frames only (last 6 frames ~192 ms) so clipped continuation is caught
@@ -361,6 +363,18 @@ class SilentVoiceCapture(
         recordJob = null
     }
 
+    suspend fun stopAndAwait() {
+        running = false
+        val job = recordJob
+        recordJob = null
+        if (job != null) {
+            try {
+                job.cancelAndJoin()
+            } catch (_: Exception) {
+            }
+        }
+    }
+
     private data class AudioEffectsBundle(
         val ns: NoiseSuppressor?,
         val aec: AcousticEchoCanceler?,
@@ -378,11 +392,7 @@ class SilentVoiceCapture(
                 AcousticEchoCanceler.create(sessionId)?.apply { enabled = true }
             } else null
         } catch (_: Exception) { null }
-        val agc = try {
-            if (AutomaticGainControl.isAvailable()) {
-                AutomaticGainControl.create(sessionId)?.apply { enabled = true }
-            } else null
-        } catch (_: Exception) { null }
+        val agc: AutomaticGainControl? = null // VOICE_RECOGNITION source handles gain; HW AGC pumps background noise between words
         return AudioEffectsBundle(ns, aec, agc)
     }
 

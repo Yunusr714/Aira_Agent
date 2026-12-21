@@ -19,8 +19,8 @@ data class CapturedUiTree(
  */
 object UiTreeExtractor {
 
-    private const val MAX_NODES = 140
-    private const val MAX_COMPACT_LINES = 45
+    private const val MAX_NODES = 160
+    private const val MAX_COMPACT_LINES = 55
 
     fun capture(root: AccessibilityNodeInfo?): CapturedUiTree {
         val nodesArray = JSONArray()
@@ -34,9 +34,10 @@ object UiTreeExtractor {
         val compactLines = ArrayList<String>(MAX_COMPACT_LINES)
         val interactiveLines = ArrayList<String>(24)
 
-        fun collectChildLabel(parent: AccessibilityNodeInfo): String {
+        fun collectChildLabel(parent: AccessibilityNodeInfo, depth: Int = 0): String {
+            if (depth > 4) return ""
             val sb = StringBuilder()
-            val limit = minOf(parent.childCount, 4)
+            val limit = minOf(parent.childCount, 8)
             for (i in 0 until limit) {
                 val c = parent.getChild(i) ?: continue
                 if (!c.isVisibleToUser) continue
@@ -46,10 +47,16 @@ object UiTreeExtractor {
                 if (t.isNotEmpty()) {
                     if (sb.isNotEmpty()) sb.append(' ')
                     sb.append(t)
-                    if (sb.length >= 48) break
+                } else {
+                    val nested = collectChildLabel(c, depth + 1)
+                    if (nested.isNotEmpty()) {
+                        if (sb.isNotEmpty()) sb.append(' ')
+                        sb.append(nested)
+                    }
                 }
+                if (sb.length >= 60) break
             }
-            return sb.toString().take(48)
+            return sb.toString().take(60)
         }
 
         fun shortenClass(clsName: String): String = when (clsName) {
@@ -126,7 +133,7 @@ object UiTreeExtractor {
                         if (flags.isNotEmpty()) append(" (").append(flags).append(')')
                     }
                     compactLines.add(line)
-                    if (isInteractive && interactiveLines.size < 22) {
+                    if (isInteractive && interactiveLines.size < 30) {
                         interactiveLines.add(line)
                     }
                 }

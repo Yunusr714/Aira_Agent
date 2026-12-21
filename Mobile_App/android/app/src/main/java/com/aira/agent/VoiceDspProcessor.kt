@@ -27,10 +27,10 @@ class VoiceDspProcessor {
     companion object {
         const val SAMPLE_RATE = 16000
         private const val HPF_ALPHA = 0.9615 // ~100 Hz cutoff at 16 kHz
-        private const val MIN_ZCR = 0.015
-        private const val MAX_ZCR = 0.52
-        private const val MAX_IMPULSE_CREST = 8.5
-        private const val MIN_UTTERANCE_PEAK = 850
+        private const val MIN_ZCR = 0.008
+        private const val MAX_ZCR = 0.78
+        private const val MAX_IMPULSE_CREST = 10.5
+        private const val MIN_UTTERANCE_PEAK = 700
         private const val TARGET_PEAK = 20000.0
         private const val MAX_GAIN = 3.0
     }

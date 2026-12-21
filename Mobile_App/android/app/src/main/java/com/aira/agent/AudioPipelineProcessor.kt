@@ -66,30 +66,37 @@ class AudioPipelineProcessor(private val context: Context) {
             denoisedLen = 0
         }
 
-        val aggressive = noiseEnv in setOf("canteen", "outdoor", "classroom")
-        try {
-            audxDenoiser = AudxDenoiser.Builder()
-                .inputSampleRate(SAMPLE_RATE)
-                .vadThreshold(if (aggressive) 0.50f else 0.40f)
-                .collectStatistics(false)
-                .workerThreadName("aira-rnnoise")
-                .onProcessedAudio { result ->
-                    latestRnnProb = result.vadProbability
-                    val samples = result.audio
-                    if (samples.isNotEmpty()) {
-                        synchronized(rnLock) {
-                            val space = OUT_RING_CAP - denoisedLen
-                            val toCopy = minOf(samples.size, space)
-                            if (toCopy > 0) {
-                                System.arraycopy(samples, 0, denoisedRing, denoisedLen, toCopy)
-                                denoisedLen += toCopy
+        val aggressive = noiseEnv in setOf("canteen", "outdoor")
+        if (aggressive) {
+            try {
+                audxDenoiser = AudxDenoiser.Builder()
+                    .inputSampleRate(SAMPLE_RATE)
+                    .vadThreshold(0.42f)
+                    .collectStatistics(false)
+                    .workerThreadName("aira-rnnoise")
+                    .onProcessedAudio { result ->
+                        latestRnnProb = result.vadProbability
+                        val samples = result.audio
+                        if (samples.isNotEmpty()) {
+                            synchronized(rnLock) {
+                                val space = OUT_RING_CAP - denoisedLen
+                                val toCopy = minOf(samples.size, space)
+                                if (toCopy > 0) {
+                                    System.arraycopy(samples, 0, denoisedRing, denoisedLen, toCopy)
+                                    denoisedLen += toCopy
+                                }
                             }
                         }
                     }
-                }
-                .build()
-            rnnoiseActive = true
-        } catch (_: Throwable) {
+                    .build()
+                rnnoiseActive = true
+            } catch (_: Throwable) {
+                audxDenoiser = null
+                rnnoiseActive = false
+            }
+        } else {
+            // In balanced/classroom environments, VOICE_RECOGNITION + 100Hz HPF preserves consonants
+            // without async RNNoise ringbuffer jitter or over-suppression.
             audxDenoiser = null
             rnnoiseActive = false
         }
