@@ -10,6 +10,8 @@ import {
   ChatEvent,
   DownloadProgress,
   InstalledAppItem,
+  KaggleConfigStatus,
+  KaggleTestResult,
   LocalModelStatus,
 } from '../types/aira';
 
@@ -199,6 +201,34 @@ export const AiraBridge = {
       throw new Error('Native Qwen LiteRT-LM deleter unavailable');
     }
     return NativeAira.deleteQwenModel();
+  },
+
+  async getKaggleConfig(): Promise<KaggleConfigStatus> {
+    if (!NativeAira?.getKaggleConfig) {
+      return {ready: false, baseUrl: '', model: 'qwen2.5:14b'};
+    }
+    return NativeAira.getKaggleConfig();
+  },
+
+  async saveKaggleConfig(
+    baseUrl: string,
+    model: string,
+    activate = true,
+  ): Promise<KaggleConfigStatus> {
+    if (!NativeAira?.saveKaggleConfig) {
+      throw new Error('Native Kaggle config module unavailable');
+    }
+    return NativeAira.saveKaggleConfig(baseUrl, model, activate);
+  },
+
+  async testKaggleConnection(
+    baseUrl: string,
+    model: string,
+  ): Promise<KaggleTestResult> {
+    if (!NativeAira?.testKaggleConnection) {
+      throw new Error('Native Kaggle test module unavailable');
+    }
+    return NativeAira.testKaggleConnection(baseUrl, model);
   },
 
   async getBenchmarkMetrics(): Promise<BenchmarkMetrics> {

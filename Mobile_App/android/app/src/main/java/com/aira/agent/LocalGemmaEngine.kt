@@ -41,6 +41,168 @@ object LocalGemmaEngine {
     private var llm: LlmInference? = null
     private var loadedPath: String = ""
 
+    fun isEngineInitialized(): Boolean = synchronized(lock) { llm != null }
+
+    fun warmUp(context: Context) {
+        if (!isModelReady(context)) return
+        synchronized(lock) {
+            try {
+                ensureEngineLocked(context)
+            } catch (t: Throwable) {
+                Log.w(TAG, "Gemma warmUp skipped: ${t.message}")
+            }
+        }
+    }
+
+    fun runTaskPrompt(
+        context: Context,
+        systemPrompt: String,
+        userPrompt: String,
+        expectJson: Boolean,
+        maxOutputTokens: Int,
+        maxOutputChars: Int,
+        temperature: Float,
+        timeoutSec: Long = STREAM_TIMEOUT_SEC,
+        externalCancel: AtomicBoolean? = null,
+    ): RawInferenceResult {
+        if (!isModelReady(context)) {
+            return RawInferenceResult(
+                text = "",
+                engineId = AiraConfigStore.MODEL_GEMMA_3_1B,
+                error = "Gemma 3 1B model file is not downloaded.",
+            )
+        }
+        val promptStart = System.currentTimeMillis()
+        val fullPrompt = buildString {
+            append("<start_of_turn>user\n")
+            if (systemPrompt.isNotBlank()) {
+                append(systemPrompt.trim()).append("\n\n")
+            }
+            append(userPrompt.trim())
+            append("\n<end_of_turn>\n<start_of_turn>model\n")
+        }
+        val promptBuildMs = System.currentTimeMillis() - promptStart
+
+        return synchronized(lock) {
+            val initStart = System.currentTimeMillis()
+            val wasLoaded = llm != null
+            val engine = try {
+                ensureEngineLocked(context)
+            } catch (t: Throwable) {
+                return@synchronized RawInferenceResult(
+                    text = "",
+                    engineId = AiraConfigStore.MODEL_GEMMA_3_1B,
+                    error = "Gemma init failed: ${t.message}",
+                )
+            }
+            val initMs = if (wasLoaded) 0L else (System.currentTimeMillis() - initStart)
+            if (initMs > 0L) LatencyTracker.lastModelInitMs = initMs
+
+            val tokenCount = try {
+                engine.sizeInTokens(fullPrompt)
+            } catch (_: Throwable) {
+                fullPrompt.length / 3
+            }
+            if (tokenCount >= MAX_CONTEXT_TOKENS - 64) {
+                return@synchronized RawInferenceResult(
+                    text = "",
+                    engineId = AiraConfigStore.MODEL_GEMMA_3_1B,
+                    initTimeMs = initMs,
+                    promptBuildMs = promptBuildMs,
+                    promptTokens = tokenCount,
+                    error = "Prompt too large ($tokenCount tokens) for local Gemma window.",
+                )
+            }
+
+            val topK = if (expectJson) 16 else 32
+            val sessionOpts = LlmInferenceSession.LlmInferenceSessionOptions.builder()
+                .setTemperature(temperature)
+                .setTopK(topK)
+                .setTopP(if (expectJson) 0.85f else 0.9f)
+                .build()
+
+            val session = LlmInferenceSession.createFromOptions(engine, sessionOpts)
+            val sb = StringBuilder(256)
+            val latch = CountDownLatch(1)
+            val cancelled = AtomicBoolean(false)
+            val timedOut = AtomicBoolean(false)
+            val infStart = System.currentTimeMillis()
+            var ttftMs = 0L
+
+            try {
+                session.addQueryChunk(fullPrompt)
+                session.generateResponseAsync(
+                    ProgressListener { partialResult, done ->
+                        if (externalCancel?.get() == true) {
+                            if (cancelled.compareAndSet(false, true)) {
+                                try {
+                                    session.cancelGenerateResponseAsync()
+                                } catch (_: Throwable) {
+                                }
+                                latch.countDown()
+                            }
+                            return@ProgressListener
+                        }
+                        if (!partialResult.isNullOrEmpty() && !cancelled.get()) {
+                            if (ttftMs == 0L) {
+                                ttftMs = System.currentTimeMillis() - infStart
+                            }
+                            sb.append(partialResult)
+                            val acc = sb.toString()
+
+                            val hasLoop = LocalLlmRouter.hasLoopPattern(acc)
+                            val tooLong = acc.length >= maxOutputChars || (acc.length / 3) >= maxOutputTokens
+                            val jsonComplete = expectJson && LocalLlmRouter.hasBalancedJsonObject(acc)
+
+                            if (hasLoop || tooLong || jsonComplete) {
+                                if (cancelled.compareAndSet(false, true)) {
+                                    try {
+                                        session.cancelGenerateResponseAsync()
+                                    } catch (_: Throwable) {
+                                    }
+                                    latch.countDown()
+                                }
+                                return@ProgressListener
+                            }
+                        }
+                        if (done) {
+                            latch.countDown()
+                        }
+                    },
+                )
+                val finished = latch.await(timeoutSec, TimeUnit.SECONDS)
+                if (!finished && cancelled.compareAndSet(false, true)) {
+                    timedOut.set(true)
+                    try {
+                        session.cancelGenerateResponseAsync()
+                    } catch (_: Throwable) {
+                    }
+                }
+                val totalInfMs = System.currentTimeMillis() - infStart
+                val outText = sb.toString()
+                val approxOutTokens = maxOf(0, (outText.length + 3) / 4)
+                return@synchronized RawInferenceResult(
+                    text = outText,
+                    engineId = AiraConfigStore.MODEL_GEMMA_3_1B,
+                    initTimeMs = initMs,
+                    promptBuildMs = promptBuildMs,
+                    promptTokens = tokenCount,
+                    ttftMs = ttftMs,
+                    inferenceTimeMs = totalInfMs,
+                    outputChars = outText.length,
+                    approxOutputTokens = approxOutTokens,
+                    cancelled = externalCancel?.get() == true,
+                    timedOut = timedOut.get(),
+                )
+            } finally {
+                try {
+                    session.close()
+                } catch (_: Throwable) {
+                }
+            }
+        }
+    }
+
     fun isModelReady(context: Context): Boolean {
         val f = File(AiraConfigStore.getGemmaModelPath(context))
         return f.exists() && f.isFile && f.length() >= MIN_MODEL_BYTES
@@ -146,9 +308,9 @@ object LocalGemmaEngine {
         val prompt = if (channel == "email") {
             buildString {
                 append("<start_of_turn>user\n")
-                append("Write a natural, polite email ready to send.\n")
-                append("Format strictly:\nSubject: <short natural subject>\n<3 concise sentences>\n")
-                append("Never write brackets like [Your Name] or placeholders. Sign off with 'Best regards,' only if needed.\n")
+                append("Write a polite, ready-to-send email based on the topic below.\n")
+                append("Return ONLY one JSON object with fields \"subject\" and \"body\".\n")
+                append("Use real sentences only. Do not include placeholders, angle brackets, or square brackets. Do not invent dates or medical diagnoses.\n")
                 if (recipient.isNotBlank()) append("Recipient: ").append(recipient).append('\n')
                 append("Topic: ").append(briefCommand.take(220)).append('\n')
                 append("<end_of_turn>\n<start_of_turn>model\n")
@@ -156,7 +318,7 @@ object LocalGemmaEngine {
         } else {
             buildString {
                 append("<start_of_turn>user\n")
-                append("Write one natural, friendly ready-to-send WhatsApp message (1 to 3 sentences, no bracket placeholders).\n")
+                append("Write one short, friendly WhatsApp message ready to send. Use real words only, no placeholders or brackets.\n")
                 append("Topic: ").append(briefCommand.take(220)).append('\n')
                 append("<end_of_turn>\n<start_of_turn>model\n")
             }

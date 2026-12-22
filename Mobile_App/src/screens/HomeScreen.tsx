@@ -1,4 +1,4 @@
-import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
@@ -22,10 +22,10 @@ import {
 } from 'react-native';
 import Feather from 'react-native-vector-icons/Feather';
 import Ionicons from 'react-native-vector-icons/Ionicons';
-import {useAuth} from '../context/AuthContext';
-import {AiraBridge} from '../native/AiraBridge';
-import {airaApi} from '../services/api';
-import {COLORS} from '../theme/colors';
+import { useAuth } from '../context/AuthContext';
+import { AiraBridge } from '../native/AiraBridge';
+import { airaApi } from '../services/api';
+import { COLORS } from '../theme/colors';
 import {
   AssistantStatus,
   BenchmarkMetrics,
@@ -66,15 +66,15 @@ const SUGGESTION_PROMPTS = [
   },
 ];
 
-const NOISE_PROFILES: {id: NoiseEnvironment; label: string; desc: string}[] = [
-  {id: 'balanced', label: 'Balanced', desc: 'Room / quiet office'},
-  {id: 'classroom', label: 'Classroom', desc: 'Echo & background voices'},
-  {id: 'canteen', label: 'Canteen', desc: 'High chatter suppression'},
-  {id: 'outdoor', label: 'Outdoor', desc: 'Wind & traffic filtering'},
+const NOISE_PROFILES: { id: NoiseEnvironment; label: string; desc: string }[] = [
+  { id: 'balanced', label: 'Balanced', desc: 'Room / quiet office' },
+  { id: 'classroom', label: 'Classroom', desc: 'Echo & background voices' },
+  { id: 'canteen', label: 'Canteen', desc: 'High chatter suppression' },
+  { id: 'outdoor', label: 'Outdoor', desc: 'Wind & traffic filtering' },
 ];
 
 export const HomeScreen: React.FC = () => {
-  const {user, token, signOut} = useAuth();
+  const { user, token, signOut } = useAuth();
 
   // Screen view transition: 'chat' <-> 'permissions'
   const [activeView, setActiveView] = useState<'chat' | 'permissions'>('chat');
@@ -96,7 +96,7 @@ export const HomeScreen: React.FC = () => {
   const [chatInput, setChatInput] = useState('');
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const chatScrollRef = useRef<ScrollView>(null);
-  const lastLocalUserTextRef = useRef<{text: string; ts: number} | null>(null);
+  const lastLocalUserTextRef = useRef<{ text: string; ts: number } | null>(null);
 
   // Installed / System Apps Permissions
   const [apps, setApps] = useState<InstalledAppItem[]>([]);
@@ -127,6 +127,13 @@ export const HomeScreen: React.FC = () => {
   const [qwenUrl, setQwenUrl] = useState(FALLBACK_QWEN_URL);
   const [qwenDlProgress, setQwenDlProgress] = useState<DownloadProgress | null>(null);
   const [downloadingQwen, setDownloadingQwen] = useState(false);
+
+  const [kaggleReady, setKaggleReady] = useState(false);
+  const [kaggleUrl, setKaggleUrl] = useState('');
+  const [kaggleModel, setKaggleModel] = useState('qwen2.5:14b');
+  const [testingKaggle, setTestingKaggle] = useState(false);
+  const [savingKaggle, setSavingKaggle] = useState(false);
+  const [kaggleMessage, setKaggleMessage] = useState('');
 
   const [voskStatus, setVoskStatus] = useState<LocalModelStatus>({
     ready: false,
@@ -171,10 +178,11 @@ export const HomeScreen: React.FC = () => {
   }, []);
 
   const refreshLocalModelsAndMetrics = useCallback(async () => {
-    const [gSt, qSt, vSt, activeId, bm] = await Promise.all([
+    const [gSt, qSt, vSt, kCfg, activeId, bm] = await Promise.all([
       AiraBridge.getGemmaModelStatus(),
       AiraBridge.getQwenModelStatus(),
       AiraBridge.getLocalVoiceModelStatus(),
+      AiraBridge.getKaggleConfig(),
       AiraBridge.getActiveLocalModel(),
       AiraBridge.getBenchmarkMetrics(),
     ]);
@@ -190,7 +198,20 @@ export const HomeScreen: React.FC = () => {
     if (vSt.defaultUrl && voskUrl === FALLBACK_VOSK_URL) {
       setVoskUrl(vSt.defaultUrl);
     }
-    setActiveModel(activeId === 'qwen_3_5_2b' ? 'qwen_3_5_2b' : 'gemma_3_1b');
+    setKaggleReady(kCfg.ready);
+    if (kCfg.baseUrl) {
+      setKaggleUrl(kCfg.baseUrl);
+    }
+    if (kCfg.model) {
+      setKaggleModel(kCfg.model);
+    }
+    setActiveModel(
+      activeId === 'kaggle_gpu'
+        ? 'kaggle_gpu'
+        : activeId === 'qwen_3_5_2b'
+        ? 'qwen_3_5_2b'
+        : 'gemma_3_1b',
+    );
     setBenchmarks(bm);
     if (bm.noiseEnvironment) {
       setNoiseEnv(bm.noiseEnvironment as NoiseEnvironment);
@@ -223,7 +244,7 @@ export const HomeScreen: React.FC = () => {
     const unsubChat = AiraBridge.subscribeChatEvents(evt => {
       // Deduplicate user echo if we optimistically added the exact text < 2s ago
       if (evt.type === 'user' && lastLocalUserTextRef.current) {
-        const {text, ts} = lastLocalUserTextRef.current;
+        const { text, ts } = lastLocalUserTextRef.current;
         if (text === evt.text.trim() && Date.now() - ts < 2500) {
           lastLocalUserTextRef.current = null;
           return;
@@ -249,7 +270,7 @@ export const HomeScreen: React.FC = () => {
           draft,
         },
       ]);
-      setTimeout(() => chatScrollRef.current?.scrollToEnd({animated: true}), 80);
+      setTimeout(() => chatScrollRef.current?.scrollToEnd({ animated: true }), 80);
     });
 
     const unsubGemma = AiraBridge.subscribeModelDownloadProgress(p => {
@@ -297,7 +318,7 @@ export const HomeScreen: React.FC = () => {
         'Offline Voice Pack Needed',
         'Download the 39 MB Offline Voice Pack in Setup for instant hands-free "Hey AIRA" wake-up.',
         [
-          {text: 'Open Setup', onPress: () => setSetupOpen(true)},
+          { text: 'Open Setup', onPress: () => setSetupOpen(true) },
           {
             text: 'Start Anyway',
             onPress: async () => {
@@ -315,8 +336,8 @@ export const HomeScreen: React.FC = () => {
         'Enable Accessibility',
         'Turn on AIRA Accessibility Service so AIRA can tap buttons, draft emails, and read screens for you.',
         [
-          {text: 'Later', style: 'cancel'},
-          {text: 'Open Settings', onPress: () => AiraBridge.openAccessibilitySettings()},
+          { text: 'Later', style: 'cancel' },
+          { text: 'Open Settings', onPress: () => AiraBridge.openAccessibilitySettings() },
         ],
       );
     }
@@ -330,7 +351,7 @@ export const HomeScreen: React.FC = () => {
     if (!cmd) return;
     if (!rawCmd) setChatInput('');
 
-    lastLocalUserTextRef.current = {text: cmd, ts: Date.now()};
+    lastLocalUserTextRef.current = { text: cmd, ts: Date.now() };
     setMessages(prev => [
       ...prev,
       {
@@ -340,7 +361,7 @@ export const HomeScreen: React.FC = () => {
         timestamp: Date.now(),
       },
     ]);
-    setTimeout(() => chatScrollRef.current?.scrollToEnd({animated: true}), 50);
+    setTimeout(() => chatScrollRef.current?.scrollToEnd({ animated: true }), 50);
 
     try {
       await AiraBridge.runTextCommand(cmd);
@@ -362,12 +383,12 @@ export const HomeScreen: React.FC = () => {
       prev.map(m =>
         m.id === msgId
           ? {
-              ...m,
-              draft: {
-                ...(m.draft || {}),
-                resolved: approved ? 'confirmed' : 'cancelled',
-              },
-            }
+            ...m,
+            draft: {
+              ...(m.draft || {}),
+              resolved: approved ? 'confirmed' : 'cancelled',
+            },
+          }
           : m,
       ),
     );
@@ -388,28 +409,87 @@ export const HomeScreen: React.FC = () => {
 
   const handleToggleAppPermission = async (pkgName: string) => {
     const updated = apps.map(a =>
-      a.package_name === pkgName ? {...a, allowed: !a.allowed} : a,
+      a.package_name === pkgName ? { ...a, allowed: !a.allowed } : a,
     );
     setApps(updated);
     await persistAllowedPackages(updated);
   };
 
   const handleBatchAppPermission = async (allowAll: boolean) => {
-    const updated = apps.map(a => ({...a, allowed: allowAll}));
+    const updated = apps.map(a => ({ ...a, allowed: allowAll }));
     setApps(updated);
     await persistAllowedPackages(updated);
   };
 
   const handleSelectLocalModel = async (modelId: LocalModelId) => {
+    if (modelId === 'kaggle_gpu' && !kaggleReady) {
+      Alert.alert(
+        'Kaggle URL Needed',
+        'Enter your Kaggle ngrok / Cloudflare Tunnel URL below and tap Save & Activate.',
+      );
+      return;
+    }
     const selected = await AiraBridge.setActiveLocalModel(modelId);
-    setActiveModel(selected === 'qwen_3_5_2b' ? 'qwen_3_5_2b' : 'gemma_3_1b');
+    setActiveModel(
+      selected === 'kaggle_gpu'
+        ? 'kaggle_gpu'
+        : selected === 'qwen_3_5_2b'
+        ? 'qwen_3_5_2b'
+        : 'gemma_3_1b',
+    );
     await refreshLocalModelsAndMetrics();
+  };
+
+  const handleTestKaggle = async () => {
+    const url = kaggleUrl.trim();
+    if (!url) {
+      Alert.alert('Enter URL', 'Paste your Kaggle ngrok or Cloudflare Tunnel URL first.');
+      return;
+    }
+    setTestingKaggle(true);
+    setKaggleMessage('Testing connection...');
+    try {
+      const res = await AiraBridge.testKaggleConnection(url, kaggleModel.trim() || 'qwen2.5:14b');
+      setKaggleMessage(res.message);
+      if (res.ok && res.availableModels.length > 0 && !res.availableModels.includes(kaggleModel.trim())) {
+        setKaggleModel(res.availableModels[0]);
+      }
+      Alert.alert(res.ok ? 'Kaggle Connected' : 'Connection Failed', res.message);
+    } catch (e: any) {
+      const msg = e?.message || 'Could not reach Kaggle endpoint.';
+      setKaggleMessage(msg);
+      Alert.alert('Connection Failed', msg);
+    } finally {
+      setTestingKaggle(false);
+    }
+  };
+
+  const handleSaveKaggle = async () => {
+    const url = kaggleUrl.trim();
+    if (!url.startsWith('http://') && !url.startsWith('https://')) {
+      Alert.alert('Invalid URL', 'Kaggle URL must start with https:// or http://');
+      return;
+    }
+    setSavingKaggle(true);
+    try {
+      const modelName = kaggleModel.trim() || 'qwen2.5:14b';
+      const saved = await AiraBridge.saveKaggleConfig(url, modelName, true);
+      setKaggleReady(saved.ready);
+      setActiveModel('kaggle_gpu');
+      setKaggleMessage(`Active on Kaggle GPU (${saved.model})`);
+      Alert.alert('Kaggle GPU Activated', `AIRA is now using ${saved.model} on Kaggle GPU with 0 MB phone LLM RAM.`);
+      await refreshLocalModelsAndMetrics();
+    } catch (e: any) {
+      Alert.alert('Save Failed', e?.message || 'Could not save Kaggle config.');
+    } finally {
+      setSavingKaggle(false);
+    }
   };
 
   const handleDownloadGemma = async () => {
     if (downloadingGemma) return;
     setDownloadingGemma(true);
-    setGemmaDlProgress({percent: 0, downloadedMb: 0, totalMb: 529});
+    setGemmaDlProgress({ percent: 0, downloadedMb: 0, totalMb: 529 });
     try {
       const res = await AiraBridge.downloadGemmaModel(gemmaUrl);
       setGemmaStatus(res);
@@ -426,7 +506,7 @@ export const HomeScreen: React.FC = () => {
   const handleDownloadQwen = async () => {
     if (downloadingQwen) return;
     setDownloadingQwen(true);
-    setQwenDlProgress({percent: 0, downloadedMb: 0, totalMb: 1020});
+    setQwenDlProgress({ percent: 0, downloadedMb: 0, totalMb: 1020 });
     try {
       const res = await AiraBridge.downloadQwenModel(qwenUrl);
       setQwenStatus(res);
@@ -443,7 +523,7 @@ export const HomeScreen: React.FC = () => {
   const handleDownloadVosk = async () => {
     if (downloadingVosk) return;
     setDownloadingVosk(true);
-    setVoskDlProgress({percent: 0, downloadedMb: 0, totalMb: 39});
+    setVoskDlProgress({ percent: 0, downloadedMb: 0, totalMb: 39 });
     try {
       const res = await AiraBridge.downloadLocalVoiceModel(voskUrl);
       setVoskStatus(res);
@@ -461,7 +541,7 @@ export const HomeScreen: React.FC = () => {
       `Delete ${label}?`,
       'This removes the downloaded model files from your phone to free storage. You can re-download anytime.',
       [
-        {text: 'Cancel', style: 'cancel'},
+        { text: 'Cancel', style: 'cancel' },
         {
           text: 'Delete',
           style: 'destructive',
@@ -562,7 +642,7 @@ export const HomeScreen: React.FC = () => {
         pointerEvents={activeView === 'chat' ? 'auto' : 'none'}
         style={[
           styles.viewLayer,
-          {transform: [{translateX: chatTranslateX}], opacity: chatOpacity},
+          { transform: [{ translateX: chatTranslateX }], opacity: chatOpacity },
         ]}>
         {/* Top Bar */}
         <View style={styles.header}>
@@ -592,8 +672,8 @@ export const HomeScreen: React.FC = () => {
                       status.state === 'error'
                         ? COLORS.danger
                         : status.running
-                        ? COLORS.accent
-                        : COLORS.textMuted,
+                          ? COLORS.accent
+                          : COLORS.textMuted,
                   },
                 ]}
               />
@@ -605,7 +685,7 @@ export const HomeScreen: React.FC = () => {
             <Switch
               value={status.running}
               onValueChange={handleToggleAssistant}
-              trackColor={{false: '#282E42', true: '#3B5BFF'}}
+              trackColor={{ false: '#282E42', true: '#3B5BFF' }}
               thumbColor={status.running ? '#FFFFFF' : '#94A3B8'}
             />
             <TouchableOpacity
@@ -621,7 +701,7 @@ export const HomeScreen: React.FC = () => {
               }}>
               <Feather name="sliders" size={19} color={COLORS.textSecondary} />
               {((!gemmaStatus.ready && !qwenStatus.ready) || !voskStatus.ready) && (
-                <View style={[styles.badgeDot, {backgroundColor: COLORS.warning}]} />
+                <View style={[styles.badgeDot, { backgroundColor: COLORS.warning }]} />
               )}
             </TouchableOpacity>
           </View>
@@ -641,8 +721,8 @@ export const HomeScreen: React.FC = () => {
                 {!gemmaStatus.ready && !qwenStatus.ready && !voskStatus.ready
                   ? 'Download a local LLM (Gemma 3 1B or Qwen 3.5 2B) + Offline Voice Pack'
                   : !gemmaStatus.ready && !qwenStatus.ready
-                  ? 'Download Gemma 3 1B or Qwen 3.5 2B (LiteRT-LM) for local AI reasoning'
-                  : 'Download Offline Voice Pack (39 MB) for wake-up speech'}
+                    ? 'Download Gemma 3 1B or Qwen 3.5 2B (LiteRT-LM) for local AI reasoning'
+                    : 'Download Offline Voice Pack (39 MB) for wake-up speech'}
               </Text>
             </View>
             <Ionicons name="chevron-forward" size={18} color={COLORS.accent} />
@@ -674,7 +754,7 @@ export const HomeScreen: React.FC = () => {
                         name={item.icon}
                         size={16}
                         color={COLORS.primary}
-                        style={{marginRight: 10}}
+                        style={{ marginRight: 10 }}
                       />
                       <Text style={styles.suggestionText}>{item.label}</Text>
                     </TouchableOpacity>
@@ -713,7 +793,7 @@ export const HomeScreen: React.FC = () => {
                         name="radio-button-on"
                         size={12}
                         color={COLORS.accent}
-                        style={{marginRight: 8}}
+                        style={{ marginRight: 8 }}
                       />
                       <Text style={styles.stepText}>{msg.text}</Text>
                     </View>
@@ -746,7 +826,7 @@ export const HomeScreen: React.FC = () => {
                           <Text
                             style={[
                               styles.resolvedText,
-                              {color: resolved === 'confirmed' ? COLORS.success : COLORS.danger},
+                              { color: resolved === 'confirmed' ? COLORS.success : COLORS.danger },
                             ]}>
                             {resolved === 'confirmed' ? 'Approved' : 'Cancelled'}
                           </Text>
@@ -775,7 +855,7 @@ export const HomeScreen: React.FC = () => {
                     <View
                       style={[
                         styles.assistantAvatar,
-                        isError && {backgroundColor: COLORS.dangerSoft},
+                        isError && { backgroundColor: COLORS.dangerSoft },
                       ]}>
                       <Ionicons
                         name={isError ? 'warning-outline' : 'sparkles'}
@@ -787,7 +867,7 @@ export const HomeScreen: React.FC = () => {
                       <Text
                         style={[
                           styles.assistantText,
-                          isError && {color: '#FCA5A5'},
+                          isError && { color: '#FCA5A5' },
                         ]}>
                         {msg.text}
                       </Text>
@@ -851,7 +931,7 @@ export const HomeScreen: React.FC = () => {
         style={[
           styles.viewLayer,
           styles.permOverlayLayer,
-          {transform: [{translateX: permTranslateX}]},
+          { transform: [{ translateX: permTranslateX }] },
         ]}>
         <View style={styles.header}>
           <TouchableOpacity
@@ -964,16 +1044,16 @@ export const HomeScreen: React.FC = () => {
               {loadingApps && (
                 <ActivityIndicator
                   color={COLORS.primary}
-                  style={{marginVertical: 20}}
+                  style={{ marginVertical: 20 }}
                 />
               )}
             </View>
           }
-          renderItem={({item}) => (
+          renderItem={({ item }) => (
             <View style={styles.appCard}>
               <View style={styles.appLeft}>
                 {item.icon_uri ? (
-                  <Image source={{uri: item.icon_uri}} style={styles.appIconImg} />
+                  <Image source={{ uri: item.icon_uri }} style={styles.appIconImg} />
                 ) : (
                   <View style={styles.appIconPlaceholder}>
                     <Ionicons name="apps-outline" size={22} color={COLORS.primary} />
@@ -992,7 +1072,7 @@ export const HomeScreen: React.FC = () => {
                       <Text
                         style={[
                           styles.typeTagText,
-                          item.is_system && {color: COLORS.accent},
+                          item.is_system && { color: COLORS.accent },
                         ]}>
                         {item.is_system ? 'SYSTEM' : 'APP'}
                       </Text>
@@ -1006,7 +1086,7 @@ export const HomeScreen: React.FC = () => {
               <Switch
                 value={item.allowed}
                 onValueChange={() => handleToggleAppPermission(item.package_name)}
-                trackColor={{false: '#2A3042', true: '#3B5BFF'}}
+                trackColor={{ false: '#2A3042', true: '#3B5BFF' }}
                 thumbColor={item.allowed ? '#FFFFFF' : '#94A3B8'}
               />
             </View>
@@ -1054,11 +1134,11 @@ export const HomeScreen: React.FC = () => {
                         <Ionicons name="checkmark-circle" size={16} color={COLORS.primary} />
                       )}
                     </View>
-                    <Text style={styles.modelSelectorEngine}>MediaPipe GenAI • 529 MB</Text>
+                    <Text style={styles.modelSelectorEngine}>MediaPipe • 529 MB</Text>
                     <Text
                       style={[
                         styles.modelSelectorState,
-                        {color: gemmaStatus.ready ? COLORS.success : COLORS.warning},
+                        { color: gemmaStatus.ready ? COLORS.success : COLORS.warning },
                       ]}>
                       {gemmaStatus.ready ? 'Installed' : 'Not Installed'}
                     </Text>
@@ -1076,13 +1156,134 @@ export const HomeScreen: React.FC = () => {
                         <Ionicons name="checkmark-circle" size={16} color={COLORS.primary} />
                       )}
                     </View>
-                    <Text style={styles.modelSelectorEngine}>LiteRT-LM Engine • 1.97 GB</Text>
+                    <Text style={styles.modelSelectorEngine}>LiteRT-LM • 1.97 GB</Text>
                     <Text
                       style={[
                         styles.modelSelectorState,
-                        {color: qwenStatus.ready ? COLORS.success : COLORS.warning},
+                        { color: qwenStatus.ready ? COLORS.success : COLORS.warning },
                       ]}>
                       {qwenStatus.ready ? 'Installed' : 'Not Installed'}
+                    </Text>
+                  </TouchableOpacity>
+                </View>
+
+                <TouchableOpacity
+                  style={[
+                    styles.modelSelectorCard,
+                    {marginTop: 10},
+                    activeModel === 'kaggle_gpu' && styles.modelSelectorCardActive,
+                  ]}
+                  onPress={() => handleSelectLocalModel('kaggle_gpu')}>
+                  <View style={styles.modelSelectorTop}>
+                    <Text style={styles.modelSelectorName}>3. Kaggle Notebook GPU</Text>
+                    {activeModel === 'kaggle_gpu' && (
+                      <Ionicons name="checkmark-circle" size={16} color={COLORS.accent} />
+                    )}
+                  </View>
+                  <Text style={styles.modelSelectorEngine}>
+                    Ollama / vLLM • {kaggleModel} • 0 MB Phone RAM
+                  </Text>
+                  <Text
+                    style={[
+                      styles.modelSelectorState,
+                      {color: kaggleReady ? COLORS.success : COLORS.warning},
+                    ]}>
+                    {kaggleReady ? 'Configured (Free T4x2 GPU)' : 'Enter Tunnel URL Below'}
+                  </Text>
+                </TouchableOpacity>
+              </View>
+
+              {/* 0.5 Kaggle Notebook GPU Setup */}
+              <View style={styles.setupCard}>
+                <View style={styles.setupCardHead}>
+                  <View style={styles.setupTitleRow}>
+                    <Ionicons name="cloud-outline" size={18} color={COLORS.accent} />
+                    <Text style={styles.setupCardTitle}>Kaggle Notebook GPU</Text>
+                  </View>
+                  <View style={[styles.readyPill, kaggleReady && styles.readyPillOk]}>
+                    <Text
+                      style={[
+                        styles.readyPillText,
+                        kaggleReady && {color: COLORS.success},
+                      ]}>
+                      {kaggleReady ? 'Configured' : 'Setup Needed'}
+                    </Text>
+                  </View>
+                </View>
+
+                <Text style={styles.inputLabel}>Kaggle ngrok / Cloudflare URL</Text>
+                <TextInput
+                  style={styles.modalInput}
+                  value={kaggleUrl}
+                  onChangeText={setKaggleUrl}
+                  placeholder="https://xxxx.ngrok-free.app/v1"
+                  placeholderTextColor={COLORS.textMuted}
+                  autoCapitalize="none"
+                />
+
+                <Text style={styles.inputLabel}>Model Name (Recommended: qwen2.5:14b)</Text>
+                <TextInput
+                  style={styles.modalInput}
+                  value={kaggleModel}
+                  onChangeText={setKaggleModel}
+                  placeholder="qwen2.5:14b"
+                  placeholderTextColor={COLORS.textMuted}
+                  autoCapitalize="none"
+                />
+
+                <View style={[styles.noiseGrid, {marginBottom: 10}]}>
+                  {['qwen2.5:14b', 'qwen2.5:7b', 'llama3.1:8b'].map(preset => (
+                    <TouchableOpacity
+                      key={preset}
+                      style={[
+                        styles.noiseChip,
+                        {width: '31%', paddingVertical: 7},
+                        kaggleModel === preset && styles.noiseChipActive,
+                      ]}
+                      onPress={() => setKaggleModel(preset)}>
+                      <Text
+                        style={[
+                          styles.noiseChipTitle,
+                          {fontSize: 11, textAlign: 'center'},
+                          kaggleModel === preset && {color: '#FFFFFF'},
+                        ]}>
+                        {preset}
+                      </Text>
+                    </TouchableOpacity>
+                  ))}
+                </View>
+
+                {!!kaggleMessage && (
+                  <Text style={[styles.progressLabel, {marginBottom: 8, textAlign: 'left'}]}>
+                    {kaggleMessage}
+                  </Text>
+                )}
+
+                <View style={styles.modelActionRow}>
+                  <TouchableOpacity
+                    style={[
+                      styles.primaryModalBtn,
+                      {flex: 1, backgroundColor: '#1E293B', borderWidth: 1, borderColor: COLORS.accent},
+                      testingKaggle && {opacity: 0.6},
+                    ]}
+                    onPress={handleTestKaggle}
+                    disabled={testingKaggle || savingKaggle}>
+                    <Ionicons name="pulse-outline" size={16} color={COLORS.accent} />
+                    <Text style={[styles.primaryModalBtnText, {color: COLORS.accent}]}>
+                      {testingKaggle ? 'Testing...' : 'Test'}
+                    </Text>
+                  </TouchableOpacity>
+                  <TouchableOpacity
+                    style={[
+                      styles.primaryModalBtn,
+                      {flex: 1.5, backgroundColor: '#0E7490'},
+                      savingKaggle && {opacity: 0.6},
+                    ]}
+                    onPress={handleSaveKaggle}
+                    disabled={savingKaggle || testingKaggle}>
+                    <Ionicons name="flash-outline" size={16} color="#FFFFFF" />
+                    <Text style={styles.primaryModalBtnText}>
+                      {savingKaggle ? 'Saving...' : 'Save & Activate'}
                     </Text>
                   </TouchableOpacity>
                 </View>
@@ -1103,7 +1304,7 @@ export const HomeScreen: React.FC = () => {
                     <Text
                       style={[
                         styles.readyPillText,
-                        gemmaStatus.ready && {color: COLORS.success},
+                        gemmaStatus.ready && { color: COLORS.success },
                       ]}>
                       {gemmaStatus.ready ? `Ready (${gemmaStatus.sizeMb} MB)` : 'Not Installed'}
                     </Text>
@@ -1126,7 +1327,7 @@ export const HomeScreen: React.FC = () => {
                       <View
                         style={[
                           styles.progressBarFill,
-                          {width: `${gemmaDlProgress.percent}%`},
+                          { width: `${gemmaDlProgress.percent}%` },
                         ]}
                       />
                     </View>
@@ -1140,8 +1341,8 @@ export const HomeScreen: React.FC = () => {
                   <TouchableOpacity
                     style={[
                       styles.primaryModalBtn,
-                      {flex: 1},
-                      downloadingGemma && {opacity: 0.6},
+                      { flex: 1 },
+                      downloadingGemma && { opacity: 0.6 },
                     ]}
                     onPress={handleDownloadGemma}
                     disabled={downloadingGemma}>
@@ -1150,15 +1351,15 @@ export const HomeScreen: React.FC = () => {
                       {downloadingGemma
                         ? 'Downloading Gemma 3 1B...'
                         : gemmaStatus.ready
-                        ? 'Re-download Gemma'
-                        : 'Download Gemma 3 1B (~529 MB)'}
+                          ? 'Re-download Gemma'
+                          : 'Download Gemma 3 1B (~529 MB)'}
                     </Text>
                   </TouchableOpacity>
                   {gemmaStatus.ready && (
                     <TouchableOpacity
                       style={[
                         styles.deleteModelBtn,
-                        deletingModel === 'gemma' && {opacity: 0.5},
+                        deletingModel === 'gemma' && { opacity: 0.5 },
                       ]}
                       onPress={() => handleDeleteModel('gemma', 'Gemma 3 1B')}
                       disabled={deletingModel === 'gemma' || downloadingGemma}>
@@ -1183,7 +1384,7 @@ export const HomeScreen: React.FC = () => {
                     <Text
                       style={[
                         styles.readyPillText,
-                        qwenStatus.ready && {color: COLORS.success},
+                        qwenStatus.ready && { color: COLORS.success },
                       ]}>
                       {qwenStatus.ready ? `Ready (${qwenStatus.sizeMb} MB)` : 'Not Installed'}
                     </Text>
@@ -1206,7 +1407,7 @@ export const HomeScreen: React.FC = () => {
                       <View
                         style={[
                           styles.progressBarFill,
-                          {width: `${qwenDlProgress.percent}%`, backgroundColor: COLORS.violet},
+                          { width: `${qwenDlProgress.percent}%`, backgroundColor: COLORS.violet },
                         ]}
                       />
                     </View>
@@ -1220,8 +1421,8 @@ export const HomeScreen: React.FC = () => {
                   <TouchableOpacity
                     style={[
                       styles.primaryModalBtn,
-                      {flex: 1, backgroundColor: '#6D28D9'},
-                      downloadingQwen && {opacity: 0.6},
+                      { flex: 1, backgroundColor: '#6D28D9' },
+                      downloadingQwen && { opacity: 0.6 },
                     ]}
                     onPress={handleDownloadQwen}
                     disabled={downloadingQwen}>
@@ -1230,15 +1431,15 @@ export const HomeScreen: React.FC = () => {
                       {downloadingQwen
                         ? 'Downloading Qwen 3.5 2B...'
                         : qwenStatus.ready
-                        ? 'Re-download Qwen 3.5 2B'
-                        : 'Download Qwen 3.5 2B (~1.97 GB)'}
+                          ? 'Re-download Qwen 3.5 2B'
+                          : 'Download Qwen 3.5 2B (~1.97 GB)'}
                     </Text>
                   </TouchableOpacity>
                   {qwenStatus.ready && (
                     <TouchableOpacity
                       style={[
                         styles.deleteModelBtn,
-                        deletingModel === 'qwen' && {opacity: 0.5},
+                        deletingModel === 'qwen' && { opacity: 0.5 },
                       ]}
                       onPress={() => handleDeleteModel('qwen', 'Qwen 3.5 2B')}
                       disabled={deletingModel === 'qwen' || downloadingQwen}>
@@ -1263,7 +1464,7 @@ export const HomeScreen: React.FC = () => {
                     <Text
                       style={[
                         styles.readyPillText,
-                        voskStatus.ready && {color: COLORS.success},
+                        voskStatus.ready && { color: COLORS.success },
                       ]}>
                       {voskStatus.ready ? `Ready (${voskStatus.sizeMb} MB)` : 'Required'}
                     </Text>
@@ -1286,7 +1487,7 @@ export const HomeScreen: React.FC = () => {
                       <View
                         style={[
                           styles.progressBarFill,
-                          {width: `${voskDlProgress.percent}%`, backgroundColor: COLORS.accent},
+                          { width: `${voskDlProgress.percent}%`, backgroundColor: COLORS.accent },
                         ]}
                       />
                     </View>
@@ -1300,8 +1501,8 @@ export const HomeScreen: React.FC = () => {
                   <TouchableOpacity
                     style={[
                       styles.primaryModalBtn,
-                      {flex: 1, backgroundColor: '#0E7490'},
-                      downloadingVosk && {opacity: 0.6},
+                      { flex: 1, backgroundColor: '#0E7490' },
+                      downloadingVosk && { opacity: 0.6 },
                     ]}
                     onPress={handleDownloadVosk}
                     disabled={downloadingVosk}>
@@ -1310,15 +1511,15 @@ export const HomeScreen: React.FC = () => {
                       {downloadingVosk
                         ? 'Installing Voice Engine...'
                         : voskStatus.ready
-                        ? 'Re-install Offline Voice'
-                        : 'Download Offline Voice (~39 MB)'}
+                          ? 'Re-install Offline Voice'
+                          : 'Download Offline Voice (~39 MB)'}
                     </Text>
                   </TouchableOpacity>
                   {voskStatus.ready && (
                     <TouchableOpacity
                       style={[
                         styles.deleteModelBtn,
-                        deletingModel === 'vosk' && {opacity: 0.5},
+                        deletingModel === 'vosk' && { opacity: 0.5 },
                       ]}
                       onPress={() => handleDeleteModel('vosk', 'Offline Voice Pack')}
                       disabled={deletingModel === 'vosk' || downloadingVosk}>
@@ -1346,7 +1547,7 @@ export const HomeScreen: React.FC = () => {
                       <Text
                         style={[
                           styles.noiseChipTitle,
-                          noiseEnv === p.id && {color: '#FFFFFF'},
+                          noiseEnv === p.id && { color: '#FFFFFF' },
                         ]}>
                         {p.label}
                       </Text>
@@ -1355,12 +1556,12 @@ export const HomeScreen: React.FC = () => {
                   ))}
                 </View>
 
-                <Text style={[styles.inputLabel, {marginTop: 12}]}>
+                <Text style={[styles.inputLabel, { marginTop: 12 }]}>
                   Optional Picovoice AccessKey (DSP Wake Accelerator)
                 </Text>
                 <View style={styles.rowGap}>
                   <TextInput
-                    style={[styles.modalInput, {flex: 1, marginBottom: 0}]}
+                    style={[styles.modalInput, { flex: 1, marginBottom: 0 }]}
                     value={picovoiceKey}
                     onChangeText={setPicovoiceKey}
                     placeholder="Optional Porcupine key..."
@@ -1419,7 +1620,7 @@ const SystemPermRow: React.FC<{
   subtitle: string;
   granted: boolean;
   onPress: () => void;
-}> = ({icon, title, subtitle, granted, onPress}) => (
+}> = ({ icon, title, subtitle, granted, onPress }) => (
   <TouchableOpacity style={styles.sysPermRow} onPress={onPress}>
     <View
       style={[
@@ -1437,14 +1638,14 @@ const SystemPermRow: React.FC<{
       <Text style={styles.sysPermSub}>{subtitle}</Text>
     </View>
     <View style={[styles.sysStatusPill, granted && styles.sysStatusPillOk]}>
-      <Text style={[styles.sysStatusText, granted && {color: COLORS.success}]}>
+      <Text style={[styles.sysStatusText, granted && { color: COLORS.success }]}>
         {granted ? 'Enabled' : 'Enable'}
       </Text>
     </View>
   </TouchableOpacity>
 );
 
-const BenchMetric: React.FC<{label: string; value: string}> = ({label, value}) => (
+const BenchMetric: React.FC<{ label: string; value: string }> = ({ label, value }) => (
   <View style={styles.benchBox}>
     <Text style={styles.benchVal}>{value}</Text>
     <Text style={styles.benchLbl}>{label}</Text>
@@ -1452,7 +1653,7 @@ const BenchMetric: React.FC<{label: string; value: string}> = ({label, value}) =
 );
 
 const styles = StyleSheet.create({
-  root: {flex: 1, backgroundColor: COLORS.bg},
+  root: { flex: 1, backgroundColor: COLORS.bg },
   viewLayer: {
     position: 'absolute',
     top: 0,
@@ -1463,7 +1664,7 @@ const styles = StyleSheet.create({
   },
   permOverlayLayer: {
     shadowColor: '#000',
-    shadowOffset: {width: -6, height: 0},
+    shadowOffset: { width: -6, height: 0 },
     shadowOpacity: 0.5,
     shadowRadius: 16,
     elevation: 14,
@@ -1496,8 +1697,8 @@ const styles = StyleSheet.create({
     borderRadius: 4,
     backgroundColor: COLORS.danger,
   },
-  headerCenter: {flex: 1, marginLeft: 12},
-  brandTitle: {fontSize: 18, fontWeight: '800', color: COLORS.textPrimary, letterSpacing: 0.6},
+  headerCenter: { flex: 1, marginLeft: 12 },
+  brandTitle: { fontSize: 18, fontWeight: '800', color: COLORS.textPrimary, letterSpacing: 0.6 },
   statusChip: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -1507,9 +1708,9 @@ const styles = StyleSheet.create({
   },
   statusChipLive: {},
   statusChipErr: {},
-  statusDot: {width: 6, height: 6, borderRadius: 3},
-  statusChipText: {fontSize: 11, color: COLORS.textSecondary, fontWeight: '600'},
-  headerRight: {flexDirection: 'row', alignItems: 'center', gap: 8},
+  statusDot: { width: 6, height: 6, borderRadius: 3 },
+  statusChipText: { fontSize: 11, color: COLORS.textSecondary, fontWeight: '600' },
+  headerRight: { flexDirection: 'row', alignItems: 'center', gap: 8 },
   setupBanner: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -1520,13 +1721,13 @@ const styles = StyleSheet.create({
     paddingHorizontal: 16,
     paddingVertical: 10,
   },
-  setupBannerLeft: {flexDirection: 'row', alignItems: 'center', gap: 10, flex: 1},
-  setupBannerText: {color: '#CFFAFE', fontSize: 12, fontWeight: '600', flex: 1},
+  setupBannerLeft: { flexDirection: 'row', alignItems: 'center', gap: 10, flex: 1 },
+  setupBannerText: { color: '#CFFAFE', fontSize: 12, fontWeight: '600', flex: 1 },
 
-  chatBody: {flex: 1},
-  chatScroll: {flex: 1},
-  chatScrollContent: {padding: 16, paddingBottom: 28, flexGrow: 1},
-  welcomeWrap: {marginTop: 12},
+  chatBody: { flex: 1 },
+  chatScroll: { flex: 1 },
+  chatScrollContent: { padding: 16, paddingBottom: 28, flexGrow: 1 },
+  welcomeWrap: { marginTop: 12 },
   youCanSayCard: {
     backgroundColor: COLORS.surface,
     borderRadius: 22,
@@ -1534,8 +1735,8 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     borderColor: COLORS.border,
   },
-  youCanSayHeader: {flexDirection: 'row', alignItems: 'center', gap: 8, marginBottom: 14},
-  youCanSayTitle: {fontSize: 17, fontWeight: '700', color: COLORS.textPrimary},
+  youCanSayHeader: { flexDirection: 'row', alignItems: 'center', gap: 8, marginBottom: 14 },
+  youCanSayTitle: { fontSize: 17, fontWeight: '700', color: COLORS.textPrimary },
   suggestionPill: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -1547,7 +1748,7 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     borderColor: 'rgba(255,255,255,0.06)',
   },
-  suggestionText: {color: COLORS.textPrimary, fontSize: 13.5, flex: 1, lineHeight: 18},
+  suggestionText: { color: COLORS.textPrimary, fontSize: 13.5, flex: 1, lineHeight: 18 },
   localCapabilityRow: {
     flexDirection: 'row',
     gap: 10,
@@ -1565,9 +1766,9 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     borderColor: COLORS.border,
   },
-  capText: {color: COLORS.textSecondary, fontSize: 11.5, fontWeight: '600'},
+  capText: { color: COLORS.textSecondary, fontSize: 11.5, fontWeight: '600' },
 
-  userBubbleWrap: {alignItems: 'flex-end', marginBottom: 12},
+  userBubbleWrap: { alignItems: 'flex-end', marginBottom: 12 },
   userBubble: {
     backgroundColor: COLORS.primary,
     borderRadius: 18,
@@ -1576,15 +1777,15 @@ const styles = StyleSheet.create({
     paddingVertical: 10,
     maxWidth: '84%',
   },
-  userBubbleText: {color: '#FFFFFF', fontSize: 14.5, lineHeight: 20},
+  userBubbleText: { color: '#FFFFFF', fontSize: 14.5, lineHeight: 20 },
   stepRow: {
     flexDirection: 'row',
     alignItems: 'center',
     marginBottom: 8,
     marginLeft: 6,
   },
-  stepText: {color: COLORS.textMuted, fontSize: 12.5, fontStyle: 'italic'},
-  assistantRow: {flexDirection: 'row', alignItems: 'flex-start', marginBottom: 14, gap: 10},
+  stepText: { color: COLORS.textMuted, fontSize: 12.5, fontStyle: 'italic' },
+  assistantRow: { flexDirection: 'row', alignItems: 'flex-start', marginBottom: 14, gap: 10 },
   assistantAvatar: {
     width: 28,
     height: 28,
@@ -1603,7 +1804,7 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     borderColor: COLORS.border,
   },
-  assistantText: {color: COLORS.textPrimary, fontSize: 14.5, lineHeight: 21},
+  assistantText: { color: COLORS.textPrimary, fontSize: 14.5, lineHeight: 21 },
 
   confirmCard: {
     backgroundColor: COLORS.surfaceAlt,
@@ -1613,9 +1814,9 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     borderColor: 'rgba(245, 158, 11, 0.35)',
   },
-  confirmHeader: {flexDirection: 'row', alignItems: 'center', gap: 8, marginBottom: 6},
-  confirmHeaderTitle: {color: COLORS.warning, fontWeight: '700', fontSize: 13},
-  confirmPrompt: {color: COLORS.textPrimary, fontSize: 14, lineHeight: 20, marginBottom: 10},
+  confirmHeader: { flexDirection: 'row', alignItems: 'center', gap: 8, marginBottom: 6 },
+  confirmHeaderTitle: { color: COLORS.warning, fontWeight: '700', fontSize: 13 },
+  confirmPrompt: { color: COLORS.textPrimary, fontSize: 14, lineHeight: 20, marginBottom: 10 },
   draftPreviewBox: {
     backgroundColor: COLORS.bg,
     borderRadius: 10,
@@ -1624,8 +1825,8 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     borderColor: COLORS.border,
   },
-  draftPreviewText: {color: COLORS.textSecondary, fontSize: 13},
-  confirmActions: {flexDirection: 'row', gap: 10},
+  draftPreviewText: { color: COLORS.textSecondary, fontSize: 13 },
+  confirmActions: { flexDirection: 'row', gap: 10 },
   cancelActionBtn: {
     flex: 1,
     backgroundColor: COLORS.surfaceElevated,
@@ -1633,7 +1834,7 @@ const styles = StyleSheet.create({
     borderRadius: 12,
     alignItems: 'center',
   },
-  cancelActionText: {color: COLORS.textPrimary, fontWeight: '700', fontSize: 13.5},
+  cancelActionText: { color: COLORS.textPrimary, fontWeight: '700', fontSize: 13.5 },
   confirmActionBtn: {
     flex: 1,
     backgroundColor: COLORS.primary,
@@ -1641,12 +1842,12 @@ const styles = StyleSheet.create({
     borderRadius: 12,
     alignItems: 'center',
   },
-  confirmActionText: {color: '#FFFFFF', fontWeight: '700', fontSize: 13.5},
-  resolvedPill: {flexDirection: 'row', alignItems: 'center', gap: 6},
-  resolvedText: {fontSize: 12.5, fontWeight: '700'},
+  confirmActionText: { color: '#FFFFFF', fontWeight: '700', fontSize: 13.5 },
+  resolvedPill: { flexDirection: 'row', alignItems: 'center', gap: 6 },
+  resolvedText: { fontSize: 12.5, fontWeight: '700' },
 
-  liveActivityRow: {flexDirection: 'row', alignItems: 'center', gap: 10, paddingVertical: 8},
-  liveActivityText: {color: COLORS.accent, fontSize: 12.5, fontWeight: '600'},
+  liveActivityRow: { flexDirection: 'row', alignItems: 'center', gap: 10, paddingVertical: 8 },
+  liveActivityText: { color: COLORS.accent, fontSize: 12.5, fontWeight: '600' },
 
   bottomBarWrap: {
     paddingHorizontal: 14,
@@ -1664,7 +1865,7 @@ const styles = StyleSheet.create({
     borderWidth: 1.5,
     borderColor: 'rgba(91, 127, 255, 0.55)',
     shadowColor: COLORS.primary,
-    shadowOffset: {width: 0, height: 0},
+    shadowOffset: { width: 0, height: 0 },
     shadowOpacity: 0.35,
     shadowRadius: 12,
     elevation: 8,
@@ -1684,7 +1885,7 @@ const styles = StyleSheet.create({
     paddingHorizontal: 12,
     paddingVertical: 8,
   },
-  sendIconBtn: {paddingHorizontal: 4},
+  sendIconBtn: { paddingHorizontal: 4 },
   micBtn: {
     width: 36,
     height: 36,
@@ -1693,11 +1894,11 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
     backgroundColor: COLORS.surfaceAlt,
   },
-  micBtnActive: {backgroundColor: COLORS.primary},
+  micBtnActive: { backgroundColor: COLORS.primary },
 
   // Permissions Screen
-  permScreenTitle: {fontSize: 18, fontWeight: '800', color: COLORS.textPrimary},
-  permListContent: {padding: 16, paddingBottom: 36},
+  permScreenTitle: { fontSize: 18, fontWeight: '800', color: COLORS.textPrimary },
+  permListContent: { padding: 16, paddingBottom: 36 },
   sectionHeading: {
     fontSize: 13,
     fontWeight: '700',
@@ -1714,7 +1915,7 @@ const styles = StyleSheet.create({
     marginBottom: 22,
     overflow: 'hidden',
   },
-  sysPermRow: {flexDirection: 'row', alignItems: 'center', padding: 14},
+  sysPermRow: { flexDirection: 'row', alignItems: 'center', padding: 14 },
   sysPermIcon: {
     width: 40,
     height: 40,
@@ -1722,20 +1923,20 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
   },
-  sysPermIconOk: {backgroundColor: COLORS.successSoft},
-  sysPermIconWarn: {backgroundColor: COLORS.warningSoft},
-  sysPermBody: {flex: 1, marginHorizontal: 12},
-  sysPermTitle: {color: COLORS.textPrimary, fontWeight: '700', fontSize: 14.5},
-  sysPermSub: {color: COLORS.textSecondary, fontSize: 12, marginTop: 2},
+  sysPermIconOk: { backgroundColor: COLORS.successSoft },
+  sysPermIconWarn: { backgroundColor: COLORS.warningSoft },
+  sysPermBody: { flex: 1, marginHorizontal: 12 },
+  sysPermTitle: { color: COLORS.textPrimary, fontWeight: '700', fontSize: 14.5 },
+  sysPermSub: { color: COLORS.textSecondary, fontSize: 12, marginTop: 2 },
   sysStatusPill: {
     backgroundColor: COLORS.warningSoft,
     paddingHorizontal: 10,
     paddingVertical: 5,
     borderRadius: 10,
   },
-  sysStatusPillOk: {backgroundColor: COLORS.successSoft},
-  sysStatusText: {color: COLORS.warning, fontSize: 11.5, fontWeight: '700'},
-  rowDivider: {height: 1, backgroundColor: COLORS.border, marginLeft: 66},
+  sysStatusPillOk: { backgroundColor: COLORS.successSoft },
+  sysStatusText: { color: COLORS.warning, fontSize: 11.5, fontWeight: '700' },
+  rowDivider: { height: 1, backgroundColor: COLORS.border, marginLeft: 66 },
 
   appsHeaderRow: {
     flexDirection: 'row',
@@ -1743,8 +1944,8 @@ const styles = StyleSheet.create({
     justifyContent: 'space-between',
     marginBottom: 10,
   },
-  appsSub: {color: COLORS.textMuted, fontSize: 12},
-  batchBtns: {flexDirection: 'row', gap: 8},
+  appsSub: { color: COLORS.textMuted, fontSize: 12 },
+  batchBtns: { flexDirection: 'row', gap: 8 },
   batchBtn: {
     backgroundColor: COLORS.surfaceAlt,
     borderRadius: 10,
@@ -1753,7 +1954,7 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     borderColor: COLORS.border,
   },
-  batchBtnText: {color: COLORS.textPrimary, fontSize: 12, fontWeight: '600'},
+  batchBtnText: { color: COLORS.textPrimary, fontSize: 12, fontWeight: '600' },
   searchBox: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -1764,8 +1965,8 @@ const styles = StyleSheet.create({
     borderColor: COLORS.border,
     marginBottom: 10,
   },
-  searchInput: {flex: 1, color: COLORS.textPrimary, paddingVertical: 10, paddingLeft: 8, fontSize: 14},
-  filterPills: {flexDirection: 'row', gap: 8, marginBottom: 12},
+  searchInput: { flex: 1, color: COLORS.textPrimary, paddingVertical: 10, paddingLeft: 8, fontSize: 14 },
+  filterPills: { flexDirection: 'row', gap: 8, marginBottom: 12 },
   filterChip: {
     backgroundColor: COLORS.surface,
     paddingHorizontal: 12,
@@ -1774,9 +1975,9 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     borderColor: COLORS.border,
   },
-  filterChipActive: {backgroundColor: COLORS.primarySoft, borderColor: COLORS.primary},
-  filterChipText: {color: COLORS.textSecondary, fontSize: 12, fontWeight: '600'},
-  filterChipTextActive: {color: COLORS.primary},
+  filterChipActive: { backgroundColor: COLORS.primarySoft, borderColor: COLORS.primary },
+  filterChipText: { color: COLORS.textSecondary, fontSize: 12, fontWeight: '600' },
+  filterChipTextActive: { color: COLORS.primary },
   appCard: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -1788,8 +1989,8 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     borderColor: COLORS.border,
   },
-  appLeft: {flexDirection: 'row', alignItems: 'center', flex: 1, marginRight: 8},
-  appIconImg: {width: 42, height: 42, borderRadius: 11},
+  appLeft: { flexDirection: 'row', alignItems: 'center', flex: 1, marginRight: 8 },
+  appIconImg: { width: 42, height: 42, borderRadius: 11 },
   appIconPlaceholder: {
     width: 42,
     height: 42,
@@ -1798,18 +1999,18 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
   },
-  appInfo: {flex: 1, marginLeft: 12},
-  appTitleRow: {flexDirection: 'row', alignItems: 'center', gap: 6},
-  appName: {color: COLORS.textPrimary, fontWeight: '700', fontSize: 14.5, flexShrink: 1},
+  appInfo: { flex: 1, marginLeft: 12 },
+  appTitleRow: { flexDirection: 'row', alignItems: 'center', gap: 6 },
+  appName: { color: COLORS.textPrimary, fontWeight: '700', fontSize: 14.5, flexShrink: 1 },
   typeTag: {
     paddingHorizontal: 6,
     paddingVertical: 2,
     borderRadius: 6,
   },
-  typeTagUser: {backgroundColor: COLORS.primarySoft},
-  typeTagSys: {backgroundColor: 'rgba(34, 211, 238, 0.14)'},
-  typeTagText: {fontSize: 9.5, fontWeight: '800', color: COLORS.primary},
-  pkgText: {color: COLORS.textMuted, fontSize: 11, marginTop: 2},
+  typeTagUser: { backgroundColor: COLORS.primarySoft },
+  typeTagSys: { backgroundColor: 'rgba(34, 211, 238, 0.14)' },
+  typeTagText: { fontSize: 9.5, fontWeight: '800', color: COLORS.primary },
+  pkgText: { color: COLORS.textMuted, fontSize: 11, marginTop: 2 },
 
   // Modal Setup
   modalBackdrop: {
@@ -1834,8 +2035,8 @@ const styles = StyleSheet.create({
     borderBottomWidth: 1,
     borderBottomColor: COLORS.border,
   },
-  modalTitle: {fontSize: 18, fontWeight: '800', color: COLORS.textPrimary},
-  modalSub: {fontSize: 12, color: COLORS.textSecondary, marginTop: 2},
+  modalTitle: { fontSize: 18, fontWeight: '800', color: COLORS.textPrimary },
+  modalSub: { fontSize: 12, color: COLORS.textSecondary, marginTop: 2 },
   closeBtn: {
     width: 34,
     height: 34,
@@ -1844,7 +2045,7 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
   },
-  modalBody: {padding: 16, paddingBottom: 34},
+  modalBody: { padding: 16, paddingBottom: 34 },
   setupCard: {
     backgroundColor: COLORS.surface,
     borderRadius: 18,
@@ -1859,17 +2060,17 @@ const styles = StyleSheet.create({
     justifyContent: 'space-between',
     marginBottom: 10,
   },
-  setupTitleRow: {flexDirection: 'row', alignItems: 'center', gap: 8, marginBottom: 4},
-  setupCardTitle: {color: COLORS.textPrimary, fontWeight: '700', fontSize: 14.5},
+  setupTitleRow: { flexDirection: 'row', alignItems: 'center', gap: 8, marginBottom: 4 },
+  setupCardTitle: { color: COLORS.textPrimary, fontWeight: '700', fontSize: 14.5 },
   readyPill: {
     backgroundColor: COLORS.warningSoft,
     paddingHorizontal: 9,
     paddingVertical: 4,
     borderRadius: 10,
   },
-  readyPillOk: {backgroundColor: COLORS.successSoft},
-  readyPillText: {color: COLORS.warning, fontSize: 11, fontWeight: '700'},
-  inputLabel: {color: COLORS.textSecondary, fontSize: 11.5, fontWeight: '600', marginBottom: 6},
+  readyPillOk: { backgroundColor: COLORS.successSoft },
+  readyPillText: { color: COLORS.warning, fontSize: 11, fontWeight: '700' },
+  inputLabel: { color: COLORS.textSecondary, fontSize: 11.5, fontWeight: '600', marginBottom: 6 },
   modalInput: {
     backgroundColor: COLORS.surfaceAlt,
     color: COLORS.textPrimary,
@@ -1881,15 +2082,15 @@ const styles = StyleSheet.create({
     borderColor: COLORS.border,
     marginBottom: 10,
   },
-  progressWrap: {marginBottom: 10},
+  progressWrap: { marginBottom: 10 },
   progressBarBg: {
     height: 6,
     borderRadius: 3,
     backgroundColor: COLORS.surfaceAlt,
     overflow: 'hidden',
   },
-  progressBarFill: {height: 6, backgroundColor: COLORS.primary},
-  progressLabel: {color: COLORS.textSecondary, fontSize: 11, marginTop: 4},
+  progressBarFill: { height: 6, backgroundColor: COLORS.primary },
+  progressLabel: { color: COLORS.textSecondary, fontSize: 11, marginTop: 4 },
   primaryModalBtn: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -1899,8 +2100,8 @@ const styles = StyleSheet.create({
     paddingVertical: 11,
     borderRadius: 12,
   },
-  primaryModalBtnText: {color: '#FFFFFF', fontWeight: '700', fontSize: 13.5},
-  modelSelectorRow: {flexDirection: 'row', gap: 10, marginTop: 8},
+  primaryModalBtnText: { color: '#FFFFFF', fontWeight: '700', fontSize: 13.5 },
+  modelSelectorRow: { flexDirection: 'row', gap: 10, marginTop: 8 },
   modelSelectorCard: {
     flex: 1,
     backgroundColor: COLORS.surfaceAlt,
@@ -1919,10 +2120,10 @@ const styles = StyleSheet.create({
     justifyContent: 'space-between',
     marginBottom: 4,
   },
-  modelSelectorName: {color: COLORS.textPrimary, fontWeight: '800', fontSize: 13.5},
-  modelSelectorEngine: {color: COLORS.textSecondary, fontSize: 11, marginBottom: 6},
-  modelSelectorState: {fontSize: 11, fontWeight: '700'},
-  modelActionRow: {flexDirection: 'row', alignItems: 'center', gap: 10},
+  modelSelectorName: { color: COLORS.textPrimary, fontWeight: '800', fontSize: 13.5 },
+  modelSelectorEngine: { color: COLORS.textSecondary, fontSize: 11, marginBottom: 6 },
+  modelSelectorState: { fontSize: 11, fontWeight: '700' },
+  modelActionRow: { flexDirection: 'row', alignItems: 'center', gap: 10 },
   deleteModelBtn: {
     width: 44,
     height: 44,
@@ -1934,7 +2135,7 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
   },
 
-  noiseGrid: {flexDirection: 'row', flexWrap: 'wrap', gap: 8, marginTop: 8},
+  noiseGrid: { flexDirection: 'row', flexWrap: 'wrap', gap: 8, marginTop: 8 },
   noiseChip: {
     width: '48%',
     backgroundColor: COLORS.surfaceAlt,
@@ -1943,19 +2144,19 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     borderColor: COLORS.border,
   },
-  noiseChipActive: {backgroundColor: COLORS.primarySoft, borderColor: COLORS.primary},
-  noiseChipTitle: {color: COLORS.textPrimary, fontWeight: '700', fontSize: 13},
-  noiseChipSub: {color: COLORS.textMuted, fontSize: 11, marginTop: 2},
-  rowGap: {flexDirection: 'row', alignItems: 'center', gap: 8},
+  noiseChipActive: { backgroundColor: COLORS.primarySoft, borderColor: COLORS.primary },
+  noiseChipTitle: { color: COLORS.textPrimary, fontWeight: '700', fontSize: 13 },
+  noiseChipSub: { color: COLORS.textMuted, fontSize: 11, marginTop: 2 },
+  rowGap: { flexDirection: 'row', alignItems: 'center', gap: 8 },
   saveSmallBtn: {
     backgroundColor: COLORS.primary,
     paddingHorizontal: 14,
     paddingVertical: 10,
     borderRadius: 12,
   },
-  saveSmallText: {color: '#FFFFFF', fontWeight: '700', fontSize: 13},
+  saveSmallText: { color: '#FFFFFF', fontWeight: '700', fontSize: 13 },
 
-  benchGrid: {flexDirection: 'row', gap: 8, marginTop: 8},
+  benchGrid: { flexDirection: 'row', gap: 8, marginTop: 8 },
   benchBox: {
     flex: 1,
     backgroundColor: COLORS.surfaceAlt,
@@ -1963,8 +2164,8 @@ const styles = StyleSheet.create({
     paddingVertical: 10,
     alignItems: 'center',
   },
-  benchVal: {color: COLORS.textPrimary, fontWeight: '800', fontSize: 13},
-  benchLbl: {color: COLORS.textMuted, fontSize: 10.5, marginTop: 2},
+  benchVal: { color: COLORS.textPrimary, fontWeight: '800', fontSize: 13 },
+  benchLbl: { color: COLORS.textMuted, fontSize: 10.5, marginTop: 2 },
 
   accountFooter: {
     flexDirection: 'row',
@@ -1976,8 +2177,8 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     borderColor: COLORS.border,
   },
-  accountName: {color: COLORS.textPrimary, fontWeight: '700', fontSize: 14},
-  accountEmail: {color: COLORS.textMuted, fontSize: 12, marginTop: 2},
+  accountName: { color: COLORS.textPrimary, fontWeight: '700', fontSize: 14 },
+  accountEmail: { color: COLORS.textMuted, fontSize: 12, marginTop: 2 },
   signOutBtn: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -1987,5 +2188,5 @@ const styles = StyleSheet.create({
     paddingVertical: 8,
     borderRadius: 10,
   },
-  signOutText: {color: COLORS.danger, fontWeight: '700', fontSize: 12.5},
+  signOutText: { color: COLORS.danger, fontWeight: '700', fontSize: 12.5 },
 });

@@ -34,6 +34,170 @@ object LocalQwenEngine {
     private var engine: Engine? = null
     private var loadedPath: String = ""
 
+    fun isEngineInitialized(): Boolean = synchronized(lock) {
+        val e = engine
+        e != null && e.isInitialized()
+    }
+
+    fun warmUp(context: Context) {
+        if (!isModelReady(context)) return
+        synchronized(lock) {
+            try {
+                ensureEngineLocked(context)
+            } catch (t: Throwable) {
+                Log.w(TAG, "Qwen warmUp skipped: ${t.message}")
+            }
+        }
+    }
+
+    fun runTaskPrompt(
+        context: Context,
+        systemPrompt: String,
+        userPrompt: String,
+        expectJson: Boolean,
+        maxOutputTokens: Int,
+        maxOutputChars: Int,
+        temperature: Double,
+        timeoutSec: Long = STREAM_TIMEOUT_SEC,
+        externalCancel: AtomicBoolean? = null,
+    ): RawInferenceResult {
+        if (!isModelReady(context)) {
+            return RawInferenceResult(
+                text = "",
+                engineId = AiraConfigStore.MODEL_QWEN_3_5_2B,
+                error = "Qwen 3.5 2B model file is not downloaded.",
+            )
+        }
+        val promptBuildStart = System.currentTimeMillis()
+        val sysClean = systemPrompt.trim()
+        val userClean = userPrompt.trim()
+        val promptBuildMs = System.currentTimeMillis() - promptBuildStart
+        val approxPromptTokens = ((sysClean.length + userClean.length) + 3) / 4
+
+        return synchronized(lock) {
+            val initStart = System.currentTimeMillis()
+            val wasLoaded = isEngineInitialized()
+            val eng = try {
+                ensureEngineLocked(context)
+            } catch (t: Throwable) {
+                return@synchronized RawInferenceResult(
+                    text = "",
+                    engineId = AiraConfigStore.MODEL_QWEN_3_5_2B,
+                    error = "Qwen LiteRT-LM init failed: ${t.message}",
+                )
+            }
+            val initMs = if (wasLoaded) 0L else (System.currentTimeMillis() - initStart)
+            if (initMs > 0L) LatencyTracker.lastModelInitMs = initMs
+
+            val topK = if (expectJson) 16 else 32
+            val convConfig = ConversationConfig(
+                systemInstruction = Contents.of(sysClean),
+                samplerConfig = SamplerConfig(topK, if (expectJson) 0.85 else 0.9, temperature, 42),
+                maxOutputToken = maxOutputTokens,
+                thinkingConfig = ThinkingConfig(false),
+            )
+            val conv = eng.createConversation(convConfig)
+            val sb = StringBuilder(256)
+            val latch = CountDownLatch(1)
+            val cancelled = AtomicBoolean(false)
+            val timedOut = AtomicBoolean(false)
+            val infStart = System.currentTimeMillis()
+            var ttftMs = 0L
+            var errMsg = ""
+
+            try {
+                conv.sendMessageAsync(
+                    userClean,
+                    object : MessageCallback {
+                        override fun onMessage(message: Message) {
+                            if (externalCancel?.get() == true) {
+                                if (cancelled.compareAndSet(false, true)) {
+                                    try {
+                                        conv.cancelProcess()
+                                    } catch (_: Throwable) {
+                                    }
+                                    latch.countDown()
+                                }
+                                return
+                            }
+                            if (cancelled.get()) return
+                            // Only extract Content.Text items; NEVER fall back to message.toString()
+                            val chunk = message.contents.contents
+                                .filterIsInstance<Content.Text>()
+                                .joinToString("") { it.text }
+                            if (chunk.isNotEmpty()) {
+                                if (ttftMs == 0L) {
+                                    ttftMs = System.currentTimeMillis() - infStart
+                                }
+                                val current = sb.toString()
+                                // Handle both incremental token chunks AND cumulative message snapshots safely
+                                if (current.isNotEmpty() && chunk.startsWith(current) && chunk.length > current.length) {
+                                    sb.setLength(0)
+                                    sb.append(chunk)
+                                } else {
+                                    sb.append(chunk)
+                                }
+                                val acc = sb.toString()
+                                val hasLoop = LocalLlmRouter.hasLoopPattern(acc)
+                                val tooLong = acc.length >= maxOutputChars
+                                val jsonDone = expectJson && LocalLlmRouter.hasBalancedJsonObject(acc)
+                                if (hasLoop || tooLong || jsonDone) {
+                                    if (cancelled.compareAndSet(false, true)) {
+                                        try {
+                                            conv.cancelProcess()
+                                        } catch (_: Throwable) {
+                                        }
+                                        latch.countDown()
+                                    }
+                                }
+                            }
+                        }
+
+                        override fun onDone() {
+                            latch.countDown()
+                        }
+
+                        override fun onError(throwable: Throwable) {
+                            errMsg = throwable.message.orEmpty()
+                            Log.w(TAG, "LiteRT-LM stream error: $errMsg")
+                            latch.countDown()
+                        }
+                    },
+                )
+                val finished = latch.await(timeoutSec, TimeUnit.SECONDS)
+                if (!finished && cancelled.compareAndSet(false, true)) {
+                    timedOut.set(true)
+                    Log.w(TAG, "LiteRT-LM timed out after ${timeoutSec}s")
+                    try {
+                        conv.cancelProcess()
+                    } catch (_: Throwable) {
+                    }
+                }
+                val totalInfMs = System.currentTimeMillis() - infStart
+                val outText = sb.toString()
+                return@synchronized RawInferenceResult(
+                    text = outText,
+                    engineId = AiraConfigStore.MODEL_QWEN_3_5_2B,
+                    initTimeMs = initMs,
+                    promptBuildMs = promptBuildMs,
+                    promptTokens = approxPromptTokens,
+                    ttftMs = ttftMs,
+                    inferenceTimeMs = totalInfMs,
+                    outputChars = outText.length,
+                    approxOutputTokens = maxOf(0, (outText.length + 3) / 4),
+                    cancelled = externalCancel?.get() == true,
+                    timedOut = timedOut.get(),
+                    error = errMsg,
+                )
+            } finally {
+                try {
+                    conv.close()
+                } catch (_: Throwable) {
+                }
+            }
+        }
+    }
+
     fun isModelReady(context: Context): Boolean {
         // Remove legacy qwen35_2b_q4.litertlm if present since it lacks prefill signatures
         val legacy = File(File(context.applicationContext.filesDir, "models"), "qwen35_2b_q4.litertlm")
@@ -129,9 +293,9 @@ object LocalQwenEngine {
             return "Quick note" to briefCommand
         }
         val sysPrompt = if (channel == "email") {
-            "Write a natural, polite email ready to send. Output strictly:\nSubject: <short subject>\n<3 concise sentences>\nNever use bracket placeholders like [Your Name]."
+            "Write a polite, ready-to-send email based on the topic. Reply ONLY with a JSON object having keys \"subject\" and \"body\". Use real sentences only. Do not output placeholders, angle brackets, or square brackets. Do not invent dates or medical conditions."
         } else {
-            "Write one natural, friendly ready-to-send WhatsApp message (1 to 3 sentences, no bracket placeholders)."
+            "Write one short, friendly WhatsApp message ready to send. Use real words only with no placeholders or brackets."
         }
         val userPrompt = buildString {
             if (recipient.isNotBlank()) append("Recipient: ").append(recipient).append('\n')
@@ -290,9 +454,14 @@ object LocalQwenEngine {
                             val chunk = message.contents.contents
                                 .filterIsInstance<Content.Text>()
                                 .joinToString("") { it.text }
-                                .ifEmpty { message.toString() }
                             if (chunk.isNotEmpty()) {
-                                sb.append(chunk)
+                                val current = sb.toString()
+                                if (current.isNotEmpty() && chunk.startsWith(current) && chunk.length > current.length) {
+                                    sb.setLength(0)
+                                    sb.append(chunk)
+                                } else {
+                                    sb.append(chunk)
+                                }
                                 val acc = sb.toString()
                                 val hasLoop = LocalLlmRouter.hasLoopPattern(acc)
                                 val tooLong = acc.length >= maxOutputChars

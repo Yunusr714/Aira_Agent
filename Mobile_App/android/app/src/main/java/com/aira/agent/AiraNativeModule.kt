@@ -526,6 +526,74 @@ class AiraNativeModule(private val reactContext: ReactApplicationContext) :
     }
 
     @ReactMethod
+    fun getKaggleConfig(promise: Promise) {
+        val map = Arguments.createMap().apply {
+            putBoolean("ready", KaggleGpuEngine.isModelReady(reactContext))
+            putString("baseUrl", AiraConfigStore.getKaggleBaseUrl(reactContext))
+            putString("model", AiraConfigStore.getKaggleModel(reactContext))
+        }
+        promise.resolve(map)
+    }
+
+    @ReactMethod
+    fun saveKaggleConfig(baseUrl: String, model: String, activate: Boolean, promise: Promise) {
+        try {
+            AiraConfigStore.setKaggleConfig(reactContext, baseUrl, model)
+            if (activate && KaggleGpuEngine.isModelReady(reactContext)) {
+                LocalLlmRouter.selectActiveModel(reactContext, AiraConfigStore.MODEL_KAGGLE_GPU)
+            }
+            val map = Arguments.createMap().apply {
+                putBoolean("ready", KaggleGpuEngine.isModelReady(reactContext))
+                putString("baseUrl", AiraConfigStore.getKaggleBaseUrl(reactContext))
+                putString("model", AiraConfigStore.getKaggleModel(reactContext))
+                putString("activeModel", LocalLlmRouter.activeModelId(reactContext))
+            }
+            promise.resolve(map)
+        } catch (t: Throwable) {
+            promise.reject("KAGGLE_SAVE_ERROR", t.message, t)
+        }
+    }
+
+    @ReactMethod
+    fun testKaggleConnection(baseUrl: String, model: String, promise: Promise) {
+        Thread {
+            try {
+                val res = KaggleGpuEngine.testConnection(baseUrl, model)
+                val modelsArr = Arguments.createArray()
+                for (m in res.availableModels) {
+                    modelsArr.pushString(m)
+                }
+                val map = Arguments.createMap().apply {
+                    putBoolean("ok", res.ok)
+                    putString("message", res.message)
+                    putArray("availableModels", modelsArr)
+                }
+                promise.resolve(map)
+            } catch (t: Throwable) {
+                promise.reject("KAGGLE_TEST_ERROR", t.message, t)
+            }
+        }.start()
+    }
+
+    @ReactMethod
+    fun setDiagnosticMode(enabled: Boolean, dryRun: Boolean, promise: Promise) {
+        DiagnosticLogger.enabled = enabled
+        DiagnosticLogger.dryRunMode = dryRun
+        promise.resolve(true)
+    }
+
+    @ReactMethod
+    fun getDiagnosticLogs(promise: Promise) {
+        promise.resolve(DiagnosticLogger.getRecordsJson().toString())
+    }
+
+    @ReactMethod
+    fun clearDiagnosticLogs(promise: Promise) {
+        DiagnosticLogger.clear()
+        promise.resolve(true)
+    }
+
+    @ReactMethod
     fun getBenchmarkMetrics(promise: Promise) {
         try {
             val summary = LatencyTracker.toSummaryJson()
@@ -536,14 +604,24 @@ class AiraNativeModule(private val reactContext: ReactApplicationContext) :
                 putDouble("avgTtsFirstAudioMs", summary.optLong("avgTtsFirstAudioMs", 0L).toDouble())
                 putDouble("avgActionMs", summary.optLong("avgActionMs", 0L).toDouble())
                 putDouble("avgTotalMs", summary.optLong("avgTotalMs", 0L).toDouble())
+                putDouble("avgPromptMs", summary.optLong("avgPromptMs", 0L).toDouble())
+                putDouble("avgTtftMs", summary.optLong("avgTtftMs", 0L).toDouble())
+                putDouble("avgParseMs", summary.optLong("avgParseMs", 0L).toDouble())
+                putDouble("avgTokensPerSec", summary.optDouble("avgTokensPerSec", 0.0))
+                putDouble("lastModelInitMs", summary.optLong("lastModelInitMs", 0L).toDouble())
+                putDouble("usedMemMb", summary.optLong("usedMemMb", 0L).toDouble())
                 putString("lastProvider", summary.optString("lastProvider", LocalLlmRouter.activeModelId(reactContext)))
                 putBoolean("lastEscalated", summary.optBoolean("lastEscalated", false))
                 putString("noiseEnvironment", AiraConfigStore.getNoiseEnvironment(reactContext))
                 putBoolean("hasPicovoiceKey", AiraConfigStore.getPicovoiceAccessKey(reactContext).isNotBlank())
                 putBoolean("gemmaReady", LocalGemmaEngine.isModelReady(reactContext))
                 putBoolean("qwenReady", LocalQwenEngine.isModelReady(reactContext))
+                putBoolean("kaggleReady", KaggleGpuEngine.isModelReady(reactContext))
+                putString("kaggleBaseUrl", AiraConfigStore.getKaggleBaseUrl(reactContext))
+                putString("kaggleModel", AiraConfigStore.getKaggleModel(reactContext))
                 putString("activeLocalModel", LocalLlmRouter.activeModelId(reactContext))
                 putBoolean("voskReady", LocalVoiceAsr.isModelReady(reactContext))
+                putBoolean("engineInitialized", LocalLlmRouter.isActiveEngineInitialized(reactContext))
             }
             promise.resolve(map)
         } catch (e: Exception) {

@@ -10,15 +10,29 @@ data class TurnLatencySample(
     val totalMs: Long,
     val provider: String,
     val escalated: Boolean,
+    val initMs: Long = 0L,
+    val promptMs: Long = 0L,
+    val ttftMs: Long = 0L,
+    val parseMs: Long = 0L,
+    val tokensPerSec: Double = 0.0,
+    val usedMemMb: Long = 0L,
 )
 
 /**
- * Production telemetry tracker (Phase 6): records end-to-end latencies across
- * ASR -> LLM/Local Gemma -> Streaming TTS -> UI Action without heap churn.
+ * Detailed production telemetry tracker recording per-stage latencies across:
+ * Model Init -> Prompt Build -> TTFT -> Inference (tok/s) -> JSON Parse -> Action -> Total.
  */
 object LatencyTracker {
     private const val MAX_SAMPLES = 20
     private val samples = ArrayDeque<TurnLatencySample>(MAX_SAMPLES + 1)
+
+    @Volatile
+    var lastModelInitMs: Long = 0L
+
+    fun currentUsedMemoryMb(): Long {
+        val rt = Runtime.getRuntime()
+        return (rt.totalMemory() - rt.freeMemory()) / (1024L * 1024L)
+    }
 
     @Synchronized
     fun record(sample: TurnLatencySample) {
@@ -36,6 +50,11 @@ object LatencyTracker {
         val avgTts = if (count > 0) samples.map { it.ttsFirstAudioMs }.average().toLong() else 0L
         val avgAction = if (count > 0) samples.map { it.actionMs }.average().toLong() else 0L
         val avgTotal = if (count > 0) samples.map { it.totalMs }.average().toLong() else 0L
+        val avgPrompt = if (count > 0) samples.map { it.promptMs }.average().toLong() else 0L
+        val avgTtft = if (count > 0) samples.map { it.ttftMs }.average().toLong() else 0L
+        val avgParse = if (count > 0) samples.map { it.parseMs }.average().toLong() else 0L
+        val tpsSamples = samples.filter { it.tokensPerSec > 0.0 }
+        val avgTps = if (tpsSamples.isNotEmpty()) tpsSamples.map { it.tokensPerSec }.average() else 0.0
         val last = samples.lastOrNull()
 
         return JSONObject().apply {
@@ -45,6 +64,12 @@ object LatencyTracker {
             put("avgTtsFirstAudioMs", avgTts)
             put("avgActionMs", avgAction)
             put("avgTotalMs", avgTotal)
+            put("avgPromptMs", avgPrompt)
+            put("avgTtftMs", avgTtft)
+            put("avgParseMs", avgParse)
+            put("avgTokensPerSec", avgTps)
+            put("lastModelInitMs", lastModelInitMs)
+            put("usedMemMb", currentUsedMemoryMb())
             put("lastProvider", last?.provider ?: "none")
             put("lastEscalated", last?.escalated ?: false)
         }

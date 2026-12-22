@@ -7,6 +7,7 @@ import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Unified local-LLM facade + shared prompt/JSON/download utilities for:
@@ -19,33 +20,42 @@ object LocalLlmRouter {
     private val PLACEHOLDER_LINE_REGEX = Regex("\\[[A-Za-z0-9 _.-]{2,32}]")
 
     fun isAnyModelReady(context: Context): Boolean =
-        LocalGemmaEngine.isModelReady(context) || LocalQwenEngine.isModelReady(context)
+        KaggleGpuEngine.isModelReady(context) ||
+            LocalGemmaEngine.isModelReady(context) ||
+            LocalQwenEngine.isModelReady(context)
 
     fun activeModelId(context: Context): String {
         val preferred = AiraConfigStore.getActiveLocalModel(context)
+        if (preferred == AiraConfigStore.MODEL_KAGGLE_GPU && KaggleGpuEngine.isModelReady(context)) {
+            return AiraConfigStore.MODEL_KAGGLE_GPU
+        }
         if (preferred == AiraConfigStore.MODEL_QWEN_3_5_2B && LocalQwenEngine.isModelReady(context)) {
             return AiraConfigStore.MODEL_QWEN_3_5_2B
         }
         if (preferred == AiraConfigStore.MODEL_GEMMA_3_1B && LocalGemmaEngine.isModelReady(context)) {
             return AiraConfigStore.MODEL_GEMMA_3_1B
         }
+        if (KaggleGpuEngine.isModelReady(context)) return AiraConfigStore.MODEL_KAGGLE_GPU
         if (LocalQwenEngine.isModelReady(context)) return AiraConfigStore.MODEL_QWEN_3_5_2B
         if (LocalGemmaEngine.isModelReady(context)) return AiraConfigStore.MODEL_GEMMA_3_1B
         return preferred
     }
 
     fun selectActiveModel(context: Context, modelId: String): String {
-        val normalized = if (modelId == AiraConfigStore.MODEL_QWEN_3_5_2B) {
-            AiraConfigStore.MODEL_QWEN_3_5_2B
-        } else {
-            AiraConfigStore.MODEL_GEMMA_3_1B
+        val normalized = when (modelId) {
+            AiraConfigStore.MODEL_KAGGLE_GPU -> AiraConfigStore.MODEL_KAGGLE_GPU
+            AiraConfigStore.MODEL_QWEN_3_5_2B -> AiraConfigStore.MODEL_QWEN_3_5_2B
+            else -> AiraConfigStore.MODEL_GEMMA_3_1B
         }
         AiraConfigStore.setActiveLocalModel(context, normalized)
-        // Release the inactive model from RAM cleanly to prevent Samsung mem-pressure kills
-        if (normalized == AiraConfigStore.MODEL_QWEN_3_5_2B) {
-            LocalGemmaEngine.release()
-        } else {
-            LocalQwenEngine.release()
+        // Release inactive local models from RAM cleanly to prevent Samsung mem-pressure kills
+        when (normalized) {
+            AiraConfigStore.MODEL_KAGGLE_GPU -> {
+                LocalGemmaEngine.release()
+                LocalQwenEngine.release()
+            }
+            AiraConfigStore.MODEL_QWEN_3_5_2B -> LocalGemmaEngine.release()
+            else -> LocalQwenEngine.release()
         }
         return normalized
     }
@@ -56,6 +66,8 @@ object LocalLlmRouter {
         memorySummary: String,
         chatSummary: String,
     ): String = when (activeModelId(context)) {
+        AiraConfigStore.MODEL_KAGGLE_GPU ->
+            KaggleGpuEngine.answerQuestionClean(context, question, memorySummary, chatSummary)
         AiraConfigStore.MODEL_QWEN_3_5_2B ->
             LocalQwenEngine.answerQuestionClean(context, question, memorySummary, chatSummary)
         else ->
@@ -68,6 +80,8 @@ object LocalLlmRouter {
         briefCommand: String,
         recipient: String = "",
     ): Pair<String, String> = when (activeModelId(context)) {
+        AiraConfigStore.MODEL_KAGGLE_GPU ->
+            KaggleGpuEngine.expandBriefContent(context, channel, briefCommand, recipient)
         AiraConfigStore.MODEL_QWEN_3_5_2B ->
             LocalQwenEngine.expandBriefContent(context, channel, briefCommand, recipient)
         else ->
@@ -86,6 +100,10 @@ object LocalLlmRouter {
         confirmed: Boolean,
         stepIdx: Int,
     ): LocalGemmaDecision = when (activeModelId(context)) {
+        AiraConfigStore.MODEL_KAGGLE_GPU -> KaggleGpuEngine.planLocalStep(
+            context, command, currentPkg, compactUiTree, permittedAppsCsv,
+            historySummary, memorySummary, chatSummary, confirmed, stepIdx,
+        )
         AiraConfigStore.MODEL_QWEN_3_5_2B -> LocalQwenEngine.planLocalStep(
             context, command, currentPkg, compactUiTree, permittedAppsCsv,
             historySummary, memorySummary, chatSummary, confirmed, stepIdx,
@@ -93,6 +111,66 @@ object LocalLlmRouter {
         else -> LocalGemmaEngine.planLocalStep(
             context, command, currentPkg, compactUiTree, permittedAppsCsv,
             historySummary, memorySummary, chatSummary, confirmed, stepIdx,
+        )
+    }
+
+    fun warmUp(context: Context) {
+        when (activeModelId(context)) {
+            AiraConfigStore.MODEL_KAGGLE_GPU -> KaggleGpuEngine.warmUp(context)
+            AiraConfigStore.MODEL_QWEN_3_5_2B -> LocalQwenEngine.warmUp(context)
+            else -> LocalGemmaEngine.warmUp(context)
+        }
+    }
+
+    fun isActiveEngineInitialized(context: Context): Boolean = when (activeModelId(context)) {
+        AiraConfigStore.MODEL_KAGGLE_GPU -> KaggleGpuEngine.isEngineInitialized(context)
+        AiraConfigStore.MODEL_QWEN_3_5_2B -> LocalQwenEngine.isEngineInitialized()
+        else -> LocalGemmaEngine.isEngineInitialized()
+    }
+
+    fun runTaskPrompt(
+        context: Context,
+        systemPrompt: String,
+        userPrompt: String,
+        expectJson: Boolean,
+        maxOutputTokens: Int,
+        maxOutputChars: Int,
+        temperature: Float,
+        timeoutSec: Long = 12L,
+        externalCancel: AtomicBoolean? = null,
+    ): RawInferenceResult = when (activeModelId(context)) {
+        AiraConfigStore.MODEL_KAGGLE_GPU -> KaggleGpuEngine.runTaskPrompt(
+            context = context,
+            systemPrompt = systemPrompt,
+            userPrompt = userPrompt,
+            expectJson = expectJson,
+            maxOutputTokens = maxOutputTokens,
+            maxOutputChars = maxOutputChars,
+            temperature = temperature,
+            timeoutSec = maxOf(timeoutSec, 35L),
+            externalCancel = externalCancel,
+        )
+        AiraConfigStore.MODEL_QWEN_3_5_2B -> LocalQwenEngine.runTaskPrompt(
+            context = context,
+            systemPrompt = systemPrompt,
+            userPrompt = userPrompt,
+            expectJson = expectJson,
+            maxOutputTokens = maxOutputTokens,
+            maxOutputChars = maxOutputChars,
+            temperature = temperature.toDouble(),
+            timeoutSec = timeoutSec,
+            externalCancel = externalCancel,
+        )
+        else -> LocalGemmaEngine.runTaskPrompt(
+            context = context,
+            systemPrompt = systemPrompt,
+            userPrompt = userPrompt,
+            expectJson = expectJson,
+            maxOutputTokens = maxOutputTokens,
+            maxOutputChars = maxOutputChars,
+            temperature = temperature,
+            timeoutSec = timeoutSec,
+            externalCancel = externalCancel,
         )
     }
 
@@ -168,38 +246,11 @@ object LocalLlmRouter {
         return ok && !target.exists()
     }
 
-    fun hasLoopPattern(text: String): Boolean = REPEAT_LOOP_REGEX.containsMatchIn(text)
+    fun hasLoopPattern(text: String): Boolean =
+        REPEAT_LOOP_REGEX.containsMatchIn(text) || LlmOutputValidator.hasRepetitionLoop(text)
 
-    fun hasBalancedJsonObject(text: String): Boolean {
-        val start = text.indexOf('{')
-        if (start < 0) return false
-        var depth = 0
-        var inString = false
-        var escaped = false
-        for (i in start until text.length) {
-            val ch = text[i]
-            if (escaped) {
-                escaped = false
-                continue
-            }
-            if (ch == '\\') {
-                escaped = true
-                continue
-            }
-            if (ch == '"') {
-                inString = !inString
-                continue
-            }
-            if (!inString) {
-                if (ch == '{') depth++
-                else if (ch == '}') {
-                    depth--
-                    if (depth == 0) return true
-                }
-            }
-        }
-        return false
-    }
+    fun hasBalancedJsonObject(text: String): Boolean =
+        LlmOutputValidator.hasBalancedJsonObject(text)
 
     fun cleanPlainReply(raw: String, command: String): String {
         return raw.trim()
@@ -259,11 +310,12 @@ object LocalLlmRouter {
         memLimit: Int,
         chatLimit: Int,
     ): String = buildString {
-        append("You control an Android screen using UI_TREE ids. Output ONE tiny JSON object only.\n")
-        append("Keys: {\"action\":\"tap|type|scroll|open_app|open_uri|confirm_required|done\",\"target_id\":int|null,\"text_input\":str|null,\"package_name\":str|null,\"submit\":bool,\"spoken_response\":str}\n")
-        append("Rules: Use exact [id] from UI_TREE. NEVER return action=\"done\" until you actually tapped/typed to finish CMD. Keep spoken_response strictly about CMD.\n")
-        append("Example tap Search button [4]: {\"action\":\"tap\",\"target_id\":4,\"spoken_response\":\"Tapping search.\"}\n")
-        append("Example type 'ndd' into [7]: {\"action\":\"type\",\"target_id\":7,\"text_input\":\"ndd\",\"submit\":true,\"spoken_response\":\"Entering destination.\"}\n")
+        append("You control an Android screen using node ids from SCREEN. Reply with one JSON object only.\n")
+        append("Allowed actions: tap, type, scroll, open_app, open_uri, confirm_required, done.\n")
+        append("Use fields: action, target_id (number), text_input, package_name, submit (true/false), spoken_response.\n")
+        append("Rules: Use exact id from SCREEN. Never return done until the requested action is actually completed. Keep spoken_response brief and strictly about CMD.\n")
+        append("Example: {\"action\":\"tap\",\"target_id\":4,\"spoken_response\":\"Tapping search.\"}\n")
+        append("Example: {\"action\":\"type\",\"target_id\":7,\"text_input\":\"hello\",\"submit\":true,\"spoken_response\":\"Typing message.\"}\n")
         if (permLimit > 0 && permittedAppsCsv.isNotBlank()) {
             append("APPS: ").append(permittedAppsCsv.take(permLimit)).append('\n')
         }

@@ -169,6 +169,13 @@ class AiraVoiceService : Service(), TextToSpeech.OnInitListener {
         overlay = AiraOverlayManager(this)
         tts = TextToSpeech(this, this)
 
+        // Pre-initialize local LLM engine once in the background so first command avoids cold weight loading
+        serviceScope.launch(Dispatchers.IO) {
+            if (LocalLlmRouter.isAnyModelReady(this@AiraVoiceService)) {
+                LocalLlmRouter.warmUp(this@AiraVoiceService)
+            }
+        }
+
         runner = AgentLoopRunner(
             context = this,
             onSpeak = { text ->

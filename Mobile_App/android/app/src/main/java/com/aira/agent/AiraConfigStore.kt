@@ -22,9 +22,14 @@ object AiraConfigStore {
     private const val KEY_QWEN_MODEL_PATH = "qwen_model_path"
     private const val KEY_ACTIVE_LOCAL_MODEL = "active_local_model"
     private const val KEY_NOISE_ENV = "noise_environment"
+    private const val KEY_KAGGLE_BASE_URL = "kaggle_base_url"
+    private const val KEY_KAGGLE_MODEL = "kaggle_model"
 
     const val MODEL_GEMMA_3_1B = "gemma_3_1b"
     const val MODEL_QWEN_3_5_2B = "qwen_3_5_2b"
+    const val MODEL_KAGGLE_GPU = "kaggle_gpu"
+
+    const val DEFAULT_KAGGLE_MODEL = "qwen2.5:14b"
 
     const val DEFAULT_GEMMA_URL =
         "https://huggingface.co/aquhm/gemma3-1b-it-int4-litert/resolve/main/gemma3-1b-it-int4.task"
@@ -135,12 +140,29 @@ object AiraConfigStore {
     }
 
     fun setActiveLocalModel(context: Context, modelId: String) {
-        val normalized = if (modelId == MODEL_QWEN_3_5_2B) MODEL_QWEN_3_5_2B else MODEL_GEMMA_3_1B
+        val normalized = when (modelId) {
+            MODEL_QWEN_3_5_2B -> MODEL_QWEN_3_5_2B
+            MODEL_KAGGLE_GPU -> MODEL_KAGGLE_GPU
+            else -> MODEL_GEMMA_3_1B
+        }
         prefs(context).edit().putString(KEY_ACTIVE_LOCAL_MODEL, normalized).apply()
     }
 
     fun getActiveLocalModel(context: Context): String =
         prefs(context).getString(KEY_ACTIVE_LOCAL_MODEL, MODEL_GEMMA_3_1B) ?: MODEL_GEMMA_3_1B
+
+    fun setKaggleConfig(context: Context, baseUrl: String, model: String) {
+        prefs(context).edit()
+            .putString(KEY_KAGGLE_BASE_URL, baseUrl.trim().trimEnd('/'))
+            .putString(KEY_KAGGLE_MODEL, model.trim().ifBlank { DEFAULT_KAGGLE_MODEL })
+            .apply()
+    }
+
+    fun getKaggleBaseUrl(context: Context): String =
+        prefs(context).getString(KEY_KAGGLE_BASE_URL, "") ?: ""
+
+    fun getKaggleModel(context: Context): String =
+        prefs(context).getString(KEY_KAGGLE_MODEL, DEFAULT_KAGGLE_MODEL) ?: DEFAULT_KAGGLE_MODEL
 
     fun getVoskModelDir(context: Context): File {
         val dir = File(context.applicationContext.filesDir, "vosk-model")

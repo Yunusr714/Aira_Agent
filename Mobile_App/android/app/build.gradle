@@ -80,6 +80,10 @@ dependencies {
     // Phase 4: Local-Only LLM Engines (Gemma 3 1B via MediaPipe + Qwen 3.5 2B via LiteRT-LM 0.19.1 Java-21 bytecode)
     implementation("com.google.mediapipe:tasks-genai:0.10.35")
     implementation("com.google.ai.edge.litertlm:litertlm-android:0.19.1")
+
+    // JVM unit tests for intent/content validation, repetition guards, and context isolation
+    testImplementation("junit:junit:4.13.2")
+    testImplementation("org.json:json:20231013")
 }
 
 configurations.all {

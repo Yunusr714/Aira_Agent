@@ -1,5 +1,18 @@
-export type LlmProvider = 'gemma_local';
-export type LocalModelId = 'gemma_3_1b' | 'qwen_3_5_2b';
+export type LlmProvider = 'gemma_local' | 'kaggle';
+export type LocalModelId = 'gemma_3_1b' | 'qwen_3_5_2b' | 'kaggle_gpu';
+
+export interface KaggleConfigStatus {
+  ready: boolean;
+  baseUrl: string;
+  model: string;
+  activeModel?: string;
+}
+
+export interface KaggleTestResult {
+  ok: boolean;
+  message: string;
+  availableModels: string[];
+}
 
 export type AssistantWireState =
   | 'idle'
@@ -106,6 +119,9 @@ export interface BenchmarkMetrics {
   hasPicovoiceKey: boolean;
   gemmaReady: boolean;
   qwenReady?: boolean;
+  kaggleReady?: boolean;
+  kaggleBaseUrl?: string;
+  kaggleModel?: string;
   activeLocalModel?: LocalModelId | string;
   voskReady: boolean;
 }

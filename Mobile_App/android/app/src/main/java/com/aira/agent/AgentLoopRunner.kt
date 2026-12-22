@@ -36,12 +36,19 @@ class AgentLoopRunner(
     @Volatile
     private var pendingConfirmation: CompletableDeferred<Boolean>? = null
 
+    @Volatile
+    private var activeRequest: RequestContext? = null
+
+    @Volatile
+    private var lastEmailDraft: EmailDraftContext? = null
+
     fun resolveConfirmation(approved: Boolean) {
         pendingConfirmation?.complete(approved)
         pendingConfirmation = null
     }
 
     fun cancelActiveTask() {
+        activeRequest?.cancel()
         pendingConfirmation?.cancel()
         pendingConfirmation = null
     }
@@ -58,12 +65,21 @@ class AgentLoopRunner(
             return ExecutionOutcome("", false)
         }
 
+        // Cancel any previous still-running request so old callbacks cannot contaminate this turn
+        activeRequest?.cancel()
+        val reqCtx = RequestContext(command = command, source = source, startedAtMs = turnStartMs)
+        activeRequest = reqCtx
+
         fun emitChat(type: String, text: String, meta: JSONObject? = null) {
-            if (isChat) onChatEvent(type, text, meta)
+            if (isChat && !reqCtx.isCancelled()) onChatEvent(type, text, meta)
         }
 
         fun speakVoice(text: String) {
-            if (!isChat) onSpeak(text)
+            if (!isChat && !reqCtx.isCancelled()) onSpeak(text)
+        }
+
+        fun updateStatus(phase: String, message: String, confirmPrompt: String? = null) {
+            if (!reqCtx.isCancelled()) onStatusUpdate(phase, message, confirmPrompt)
         }
 
         emitChat("user", command)
@@ -79,14 +95,14 @@ class AgentLoopRunner(
             if (local.handled) {
                 if (isLocked && local.launchedPackage.isNotBlank()) {
                     val lockMsg = "Your phone is locked. Please unlock it first so I can open that app safely."
-                    onStatusUpdate("speaking", lockMsg, null)
+                    updateStatus("speaking", lockMsg)
                     emitChat("assistant", lockMsg)
                     speakVoice(lockMsg)
                     return ExecutionOutcome(lockMsg, false)
                 }
                 recordTurn(command, local.spokenResponse)
                 recordTaskMemory(command, local.spokenResponse)
-                onStatusUpdate("speaking", local.spokenResponse, null)
+                updateStatus("speaking", local.spokenResponse)
                 emitChat("assistant", local.spokenResponse)
                 speakVoice(local.spokenResponse)
                 LatencyTracker.record(
@@ -98,6 +114,7 @@ class AgentLoopRunner(
                         totalMs = System.currentTimeMillis() - turnStartMs,
                         provider = "local_fast_path",
                         escalated = false,
+                        usedMemMb = LatencyTracker.currentUsedMemoryMb(),
                     ),
                 )
                 return ExecutionOutcome(local.spokenResponse, local.continueConversation)
@@ -107,59 +124,65 @@ class AgentLoopRunner(
         val installedSummary = buildPermittedAppsSnapshot()
         val allowedSet = AiraConfigStore.getPermittedPackages(context)
 
-        // Step 2: Fast deterministic Gmail / Email Composer & Auto-Send pipeline
-        val emailOutcome = tryHandleEmailTask(
-            command = command,
-            isLocked = isLocked,
-            installedSummary = installedSummary,
-            allowedSet = allowedSet,
-            isChat = isChat,
-            asrLatencyMs = asrLatencyMs,
-            turnStartMs = turnStartMs,
-        )
-        if (emailOutcome != null) {
-            return emailOutcome
+        // Step 2: Fast zero-overhead direct routing for explicit structured commands
+        // (avoids wasting 10-20s on a Stage-1 intent LLM call when app/action/params are already explicit!)
+        val directPlan = tryExtractExplicitPlan(command, lastEmailDraft)
+        if (directPlan != null) {
+            if (!LocalLlmRouter.isAnyModelReady(context) && directPlan.action == ActionId.DRAFT_EMAIL && directPlan.generateContent) {
+                val emailOutcome = tryHandleEmailTask(
+                    command = command,
+                    isLocked = isLocked,
+                    installedSummary = installedSummary,
+                    allowedSet = allowedSet,
+                    isChat = isChat,
+                    asrLatencyMs = asrLatencyMs,
+                    turnStartMs = turnStartMs,
+                )
+                if (emailOutcome != null) return emailOutcome
+            }
+            if (directPlan.action == ActionId.PREPARE_WHATSAPP_MESSAGE) {
+                lastEmailDraft = null
+            }
+            val directOutcome = executeValidatedPlan(
+                plan = directPlan,
+                reqCtx = reqCtx,
+                command = command,
+                allowedSet = allowedSet,
+                isLocked = isLocked,
+                isChat = isChat,
+                asrLatencyMs = asrLatencyMs,
+                turnStartMs = turnStartMs,
+                intentRaw = RawInferenceResult(text = "direct_route", engineId = "fast_router"),
+                intentParseMs = 0L,
+                intentValidationStatus = "direct_ok",
+                emitChat = ::emitChat,
+                speakVoice = ::speakVoice,
+                updateStatus = ::updateStatus,
+            )
+            if (directOutcome != null) return directOutcome
         }
 
         if (!LocalLlmRouter.isAnyModelReady(context)) {
+            val emailOutcome = tryHandleEmailTask(
+                command = command,
+                isLocked = isLocked,
+                installedSummary = installedSummary,
+                allowedSet = allowedSet,
+                isChat = isChat,
+                asrLatencyMs = asrLatencyMs,
+                turnStartMs = turnStartMs,
+            )
+            if (emailOutcome != null) {
+                return emailOutcome
+            }
             val msg = "Download Gemma 3 1B or Qwen 3.5 2B in Setup to run full AI chat & multi-app automation."
-            onStatusUpdate("error", msg, null)
+            updateStatus("error", msg)
             emitChat("error", msg)
             speakVoice(msg)
             return ExecutionOutcome(msg, false)
         }
 
-        // Step 3: General Questions / Conversational Explanations via clean plain-text local LLM Q&A (zero echo)
-        if (isGeneralQuestion(command)) {
-            onStatusUpdate("processing", "Thinking locally...", null)
-            val llmStartMs = System.currentTimeMillis()
-            val answer = LocalLlmRouter.answerQuestionClean(
-                context = context,
-                question = command,
-                memorySummary = localTaskMemory.joinToString(" | "),
-                chatSummary = formatRecentChat(),
-            )
-            val llmMs = System.currentTimeMillis() - llmStartMs
-            recordTurn(command, answer)
-            recordTaskMemory(command, answer)
-            onStatusUpdate("speaking", answer, null)
-            emitChat("assistant", answer)
-            speakVoice(answer)
-            LatencyTracker.record(
-                TurnLatencySample(
-                    asrMs = asrLatencyMs,
-                    llmMs = llmMs,
-                    ttsFirstAudioMs = System.currentTimeMillis() - turnStartMs,
-                    actionMs = 0L,
-                    totalMs = System.currentTimeMillis() - turnStartMs,
-                    provider = LocalLlmRouter.activeModelId(context),
-                    escalated = false,
-                ),
-            )
-            return ExecutionOutcome(answer, true)
-        }
-
-        // Step 4: Deterministic Universal App Launch, Fuzzy Matching & Fast Shortcuts (YouTube, Maps, Camera, Alarm, Any App)
+        // Step 3: Fast Universal App Launch & Shortcuts (YouTube play/search, Maps, any installed app) — 0 LLM calls!
         var effectiveCommand = command
         val appSetup = prepareTargetAppContext(
             command = command,
@@ -174,6 +197,94 @@ class AgentLoopRunner(
         }
         if (appSetup.remainingSubtask.isNotBlank()) {
             effectiveCommand = appSetup.remainingSubtask
+        } else {
+            // Step 4: General Questions / Conversational Explanations via clean plain-text local LLM Q&A
+            if (isGeneralQuestion(command)) {
+                updateStatus("processing", "Thinking locally...")
+                val llmStartMs = System.currentTimeMillis()
+                val needsCtx = hasContextReference(command)
+                val answer = LocalLlmRouter.answerQuestionClean(
+                    context = context,
+                    question = command,
+                    memorySummary = if (needsCtx) localTaskMemory.joinToString(" | ") else "",
+                    chatSummary = if (needsCtx) formatRecentChat() else "",
+                )
+                val llmMs = System.currentTimeMillis() - llmStartMs
+                recordTurn(command, answer)
+                recordTaskMemory(command, answer)
+                updateStatus("speaking", answer)
+                emitChat("assistant", answer)
+                speakVoice(answer)
+                LatencyTracker.record(
+                    TurnLatencySample(
+                        asrMs = asrLatencyMs,
+                        llmMs = llmMs,
+                        ttsFirstAudioMs = System.currentTimeMillis() - turnStartMs,
+                        actionMs = 0L,
+                        totalMs = System.currentTimeMillis() - turnStartMs,
+                        provider = LocalLlmRouter.activeModelId(context),
+                        escalated = false,
+                        usedMemMb = LatencyTracker.currentUsedMemoryMb(),
+                    ),
+                )
+                return ExecutionOutcome(answer, true)
+            }
+
+            // Step 5: Ambiguous/unseen commands use compact Stage-1 LLM Intent Understanding -> ActionDispatcher
+            updateStatus("processing", "Understanding your request...")
+            val intentResult = IntentAndContentEngine.classifyIntent(
+                context = context,
+                reqCtx = reqCtx,
+                previousEmail = lastEmailDraft,
+            )
+            if (reqCtx.isCancelled()) {
+                return ExecutionOutcome("", false)
+            }
+            val plan = intentResult.plan
+            if (plan != null) {
+                val res = executeValidatedPlan(
+                    plan = plan,
+                    reqCtx = reqCtx,
+                    command = command,
+                    allowedSet = allowedSet,
+                    isLocked = isLocked,
+                    isChat = isChat,
+                    asrLatencyMs = asrLatencyMs,
+                    turnStartMs = turnStartMs,
+                    intentRaw = intentResult.rawInference,
+                    intentParseMs = intentResult.parseTimeMs,
+                    intentValidationStatus = intentResult.validationStatus,
+                    emitChat = ::emitChat,
+                    speakVoice = ::speakVoice,
+                    updateStatus = ::updateStatus,
+                )
+                if (res != null) return res
+            } else {
+                DiagnosticLogger.record(
+                    PipelineDiagnosticRecord(
+                        requestId = reqCtx.requestId,
+                        commandRedacted = DiagnosticLogger.redact(command),
+                        engineId = intentResult.rawInference.engineId,
+                        modelInitialized = LocalLlmRouter.isActiveEngineInitialized(context),
+                        promptTokens = intentResult.rawInference.promptTokens,
+                        rawOutputRedacted = DiagnosticLogger.redact(intentResult.rawInference.text),
+                        parsedAction = "NONE",
+                        validationStatus = intentResult.validationStatus,
+                        selectedHandler = "FallbackUiLoop",
+                        initMs = intentResult.rawInference.initTimeMs,
+                        promptMs = intentResult.rawInference.promptBuildMs,
+                        ttftMs = intentResult.rawInference.ttftMs,
+                        inferenceMs = intentResult.rawInference.inferenceTimeMs,
+                        parseMs = intentResult.parseTimeMs,
+                        actionMs = 0L,
+                        totalMs = System.currentTimeMillis() - turnStartMs,
+                        tokensPerSec = intentResult.rawInference.tokensPerSecond,
+                        usedMemoryMb = LatencyTracker.currentUsedMemoryMb(),
+                        finalStatus = "intent_validation_failed",
+                        errorDetail = intentResult.errorDetail,
+                    ),
+                )
+            }
         }
 
         val history = JSONArray()
@@ -423,6 +534,346 @@ class AgentLoopRunner(
         onStatusUpdate("speaking", doneMsg, null)
         if (isChat) onChatEvent("assistant", doneMsg, null) else onSpeak(doneMsg)
         return ExecutionOutcome(doneMsg, !isChat)
+    }
+
+    /**
+     * Zero-latency structural parser for clearly explicit commands so simple actions
+     * (email draft, WhatsApp send/tell with exact message, flashlight, alarm, email follow-up)
+     * never wait 10-20s for a redundant Stage-1 intent LLM call.
+     */
+    private fun tryExtractExplicitPlan(
+        command: String,
+        previousEmail: EmailDraftContext?,
+    ): CommandIntentPlan? {
+        val norm = normalizeSpokenEmail(command.trim())
+        val low = norm.lowercase()
+
+        // 1. Explicit Email follow-up ("make it more professional", "rewrite that email")
+        if (previousEmail != null && LlmOutputValidator.isEmailFollowUp(norm)) {
+            return CommandIntentPlan(
+                action = ActionId.DRAFT_EMAIL,
+                recipient = previousEmail.recipient,
+                purpose = previousEmail.purpose,
+                generateContent = true,
+            )
+        }
+
+        // 2. Explicit Flashlight command
+        val flashMatch = Regex("\\b(turn\\s+on|switch\\s+on|enable|turn\\s+off|switch\\s+off|disable|toggle)\\s+(?:the\\s+)?(?:flashlight|torch)\\b", RegexOption.IGNORE_CASE).find(norm)
+            ?: Regex("\\b(?:flashlight|torch)\\s+(on|off)\\b", RegexOption.IGNORE_CASE).find(norm)
+        if (flashMatch != null) {
+            val word = flashMatch.groupValues[1].lowercase()
+            val state = when {
+                word.contains("on") || word == "enable" -> "on"
+                word.contains("off") || word == "disable" -> "off"
+                else -> "toggle"
+            }
+            return CommandIntentPlan(action = ActionId.TOGGLE_FLASHLIGHT, state = state)
+        }
+
+        // 3. Explicit WhatsApp Message command ("send a whatsapp message to X saying Y", "tell X on whatsapp Y")
+        if (low.contains("whatsapp") || low.contains("watsapp") || low.contains("whatsap")) {
+            val waSendWithMsg = Regex(
+                "(?:send|write|prepare|draft|text)\\s+(?:a\\s+)?(?:whatsapp\\s+)?(?:message\\s+)?(?:to\\s+)?([a-zA-Z0-9 ._'+-]+?)\\s+(?:on\\s+whatsapp\\s+)?(?:saying|that|with\\s+message|message)\\s+(.+)$",
+                RegexOption.IGNORE_CASE,
+            ).find(norm)
+            if (waSendWithMsg != null) {
+                val rec = waSendWithMsg.groupValues[1]
+                    .replace(Regex("\\b(?:on\\s+whatsapp|whatsapp|please|a\\s+message)\\b", RegexOption.IGNORE_CASE), "")
+                    .trim()
+                val msg = waSendWithMsg.groupValues[2].trim()
+                if (rec.isNotBlank() && msg.isNotBlank() && !low.contains("top chat") && !low.contains("first chat")) {
+                    return CommandIntentPlan(
+                        action = ActionId.PREPARE_WHATSAPP_MESSAGE,
+                        recipient = rec,
+                        message = msg,
+                        generateContent = false,
+                        wantsSend = true,
+                    )
+                }
+            }
+
+            val waTell = Regex(
+                "tell\\s+([a-zA-Z0-9 ._'+-]+?)\\s+(?:on\\s+whatsapp\\s+)(?:that\\s+)?(.+)$",
+                RegexOption.IGNORE_CASE,
+            ).find(norm)
+            if (waTell != null) {
+                val rec = waTell.groupValues[1].trim()
+                val msg = waTell.groupValues[2].trim()
+                if (rec.isNotBlank() && msg.isNotBlank()) {
+                    return CommandIntentPlan(
+                        action = ActionId.PREPARE_WHATSAPP_MESSAGE,
+                        recipient = rec,
+                        message = msg,
+                        generateContent = false,
+                        wantsSend = true,
+                    )
+                }
+            }
+
+            val waGenerate = Regex(
+                "(?:write|generate|draft|prepare)\\s+(?:a\\s+)?(.+?)\\s+(?:for|to)\\s+([a-zA-Z0-9 ._'+-]+?)\\s+(?:and\\s+(?:prepare|send)\\s+(?:it\\s+)?)?(?:on|in)\\s+whatsapp$",
+                RegexOption.IGNORE_CASE,
+            ).find(norm)
+            if (waGenerate != null) {
+                val purpose = waGenerate.groupValues[1].trim()
+                val rec = waGenerate.groupValues[2].trim()
+                if (rec.isNotBlank() && purpose.isNotBlank()) {
+                    return CommandIntentPlan(
+                        action = ActionId.PREPARE_WHATSAPP_MESSAGE,
+                        recipient = rec,
+                        purpose = purpose,
+                        generateContent = true,
+                    )
+                }
+            }
+            return null
+        }
+
+        // 4. Explicit Email Draft / Send command (must NOT mention WhatsApp)
+        val emailMatch = Regex("[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}").find(norm)
+        val isEmailIntent = emailMatch != null ||
+            ((low.contains("email") || low.contains("gmail")) &&
+                (low.contains("draft") || low.contains("send") || low.contains("compose") || low.contains("write")))
+        if (isEmailIntent) {
+            val recipient = emailMatch?.value.orEmpty()
+            val subjMatch = Regex("subject\\s+([^,;]+?)(?:\\s+(?:saying|body|message|content)\\s+|$)", RegexOption.IGNORE_CASE).find(norm)
+            val wantsSend = low.contains("send") && !low.contains("draft only") && !low.startsWith("draft")
+            return CommandIntentPlan(
+                action = ActionId.DRAFT_EMAIL,
+                recipient = recipient,
+                subject = subjMatch?.groupValues?.get(1)?.trim().orEmpty(),
+                purpose = norm,
+                generateContent = true,
+                wantsSend = wantsSend,
+            )
+        }
+
+        return null
+    }
+
+    private suspend fun executeValidatedPlan(
+        plan: CommandIntentPlan,
+        reqCtx: RequestContext,
+        command: String,
+        allowedSet: Set<String>,
+        isLocked: Boolean,
+        isChat: Boolean,
+        asrLatencyMs: Long,
+        turnStartMs: Long,
+        intentRaw: RawInferenceResult,
+        intentParseMs: Long,
+        intentValidationStatus: String,
+        emitChat: (String, String, JSONObject?) -> Unit,
+        speakVoice: (String) -> Unit,
+        updateStatus: (String, String, String?) -> Unit,
+    ): ExecutionOutcome? {
+        var totalInitMs = intentRaw.initTimeMs
+        var totalPromptMs = intentRaw.promptBuildMs
+        val totalTtftMs = intentRaw.ttftMs
+        var totalInfMs = intentRaw.inferenceTimeMs
+        var totalParseMs = intentParseMs
+        var totalOutTokens = intentRaw.approxOutputTokens
+
+        var generatedEmail: GeneratedEmail? = null
+        var resolvedWaMessage = plan.message
+        var contentValidationStatus = "ok"
+
+        // Stage 2: Dedicated content generation ONLY when required
+        if (plan.action == ActionId.DRAFT_EMAIL) {
+            if (plan.generateContent || plan.subject.isBlank() || plan.message.isBlank()) {
+                if (!LocalLlmRouter.isAnyModelReady(context)) {
+                    return null
+                }
+                updateStatus("processing", "Generating email content locally...", null)
+                emitChat("step", "Generating email content locally...", null)
+                val emailRes = IntentAndContentEngine.generateEmail(
+                    context = context,
+                    reqCtx = reqCtx,
+                    recipient = ActionDispatcher.normalizeSpokenEmail(plan.recipient),
+                    purpose = plan.purpose.ifBlank { command },
+                    previousEmail = lastEmailDraft,
+                )
+                totalInitMs += emailRes.rawInference.initTimeMs
+                totalPromptMs += emailRes.rawInference.promptBuildMs
+                totalInfMs += emailRes.rawInference.inferenceTimeMs
+                totalParseMs += emailRes.parseTimeMs
+                totalOutTokens += emailRes.rawInference.approxOutputTokens
+                contentValidationStatus = emailRes.validationStatus
+
+                updateStatus("processing", "Validating generated email...", null)
+                generatedEmail = emailRes.email
+                if (generatedEmail != null) {
+                    lastEmailDraft = EmailDraftContext(
+                        recipient = ActionDispatcher.normalizeSpokenEmail(plan.recipient),
+                        subject = generatedEmail.subject,
+                        body = generatedEmail.body,
+                        purpose = plan.purpose.ifBlank { command },
+                    )
+                }
+            } else {
+                val err = LlmOutputValidator.validateEmailDraft(plan.subject, plan.message, command)
+                if (err == null) {
+                    generatedEmail = GeneratedEmail(plan.subject, plan.message)
+                    lastEmailDraft = EmailDraftContext(
+                        recipient = ActionDispatcher.normalizeSpokenEmail(plan.recipient),
+                        subject = plan.subject,
+                        body = plan.message,
+                        purpose = plan.purpose.ifBlank { command },
+                    )
+                } else {
+                    contentValidationStatus = err
+                }
+            }
+        } else if (plan.action == ActionId.PREPARE_WHATSAPP_MESSAGE) {
+            lastEmailDraft = null
+            if (plan.generateContent && plan.message.isBlank()) {
+                if (!LocalLlmRouter.isAnyModelReady(context)) {
+                    return ExecutionOutcome("Please download a local model in Setup to generate WhatsApp messages.", false)
+                }
+                updateStatus("processing", "Drafting WhatsApp message...", null)
+                emitChat("step", "Drafting WhatsApp message...", null)
+                val msgRes = IntentAndContentEngine.generateWhatsAppMessage(
+                    context = context,
+                    reqCtx = reqCtx,
+                    recipient = plan.recipient,
+                    purpose = plan.purpose.ifBlank { command },
+                )
+                totalInitMs += msgRes.rawInference.initTimeMs
+                totalPromptMs += msgRes.rawInference.promptBuildMs
+                totalInfMs += msgRes.rawInference.inferenceTimeMs
+                totalParseMs += msgRes.parseTimeMs
+                totalOutTokens += msgRes.rawInference.approxOutputTokens
+                contentValidationStatus = msgRes.validationStatus
+                resolvedWaMessage = msgRes.message.orEmpty()
+            }
+        } else if (!LlmOutputValidator.isEmailFollowUp(command)) {
+            lastEmailDraft = null
+        }
+
+        if (reqCtx.isCancelled()) return ExecutionOutcome("", false)
+
+        val handlerName = ActionDispatcher.handlerNameFor(plan.action)
+        if (DiagnosticLogger.dryRunMode) {
+            val tps = if (totalInfMs > 0) (totalOutTokens * 1000.0) / totalInfMs.toDouble() else 0.0
+            DiagnosticLogger.record(
+                PipelineDiagnosticRecord(
+                    requestId = reqCtx.requestId,
+                    commandRedacted = DiagnosticLogger.redact(command),
+                    engineId = intentRaw.engineId,
+                    modelInitialized = LocalLlmRouter.isActiveEngineInitialized(context),
+                    promptTokens = intentRaw.promptTokens,
+                    rawOutputRedacted = DiagnosticLogger.redact(intentRaw.text),
+                    parsedAction = plan.action.name,
+                    validationStatus = "$intentValidationStatus/$contentValidationStatus",
+                    selectedHandler = handlerName,
+                    initMs = totalInitMs,
+                    promptMs = totalPromptMs,
+                    ttftMs = totalTtftMs,
+                    inferenceMs = totalInfMs,
+                    parseMs = totalParseMs,
+                    actionMs = 0L,
+                    totalMs = System.currentTimeMillis() - turnStartMs,
+                    tokensPerSec = tps,
+                    usedMemoryMb = LatencyTracker.currentUsedMemoryMb(),
+                    finalStatus = "dry_run",
+                ),
+            )
+            val dryMsg = "Diagnostic dry-run: action=${plan.action.name}, handler=$handlerName, validation=$contentValidationStatus."
+            updateStatus("speaking", dryMsg, null)
+            emitChat("assistant", dryMsg, null)
+            return ExecutionOutcome(dryMsg, true)
+        }
+
+        val actStart = System.currentTimeMillis()
+        val dispatchRes = ActionDispatcher.dispatch(
+            context = context,
+            plan = plan,
+            allowedSet = allowedSet,
+            isLocked = isLocked,
+            emailDraft = generatedEmail,
+            resolvedMessage = resolvedWaMessage,
+            onStatus = { phase, msg -> updateStatus(phase, msg, null) },
+            onStep = { stepMsg -> emitChat("step", stepMsg, null) },
+            onConfirm = { appLabel, prompt, preview ->
+                val meta = JSONObject().apply {
+                    put("app", appLabel)
+                    put("action", "confirm_required")
+                    if (preview.isNotBlank()) put("previewText", preview)
+                    put("command", command)
+                }
+                emitChat("confirm_card", prompt, meta)
+                updateStatus("awaiting_confirmation", prompt, prompt)
+                speakVoice(prompt)
+                val deferred = CompletableDeferred<Boolean>()
+                pendingConfirmation = deferred
+                try {
+                    deferred.await()
+                } catch (ce: CancellationException) {
+                    pendingConfirmation = null
+                    throw ce
+                }
+            },
+        )
+        val actionMs = System.currentTimeMillis() - actStart
+        val tps = if (totalInfMs > 0) (totalOutTokens * 1000.0) / totalInfMs.toDouble() else 0.0
+
+        DiagnosticLogger.record(
+            PipelineDiagnosticRecord(
+                requestId = reqCtx.requestId,
+                commandRedacted = DiagnosticLogger.redact(command),
+                engineId = intentRaw.engineId,
+                modelInitialized = LocalLlmRouter.isActiveEngineInitialized(context),
+                promptTokens = intentRaw.promptTokens,
+                rawOutputRedacted = DiagnosticLogger.redact(intentRaw.text),
+                parsedAction = plan.action.name,
+                validationStatus = "$intentValidationStatus/$contentValidationStatus",
+                selectedHandler = handlerName,
+                initMs = totalInitMs,
+                promptMs = totalPromptMs,
+                ttftMs = totalTtftMs,
+                inferenceMs = totalInfMs,
+                parseMs = totalParseMs,
+                actionMs = actionMs,
+                totalMs = System.currentTimeMillis() - turnStartMs,
+                tokensPerSec = tps,
+                usedMemoryMb = LatencyTracker.currentUsedMemoryMb(),
+                finalStatus = dispatchRes.statusDetail.ifBlank { if (dispatchRes.success) "ok" else "failed" },
+                errorDetail = if (!dispatchRes.success) dispatchRes.statusDetail else "",
+            ),
+        )
+
+        LatencyTracker.record(
+            TurnLatencySample(
+                asrMs = asrLatencyMs,
+                llmMs = totalInfMs,
+                ttsFirstAudioMs = System.currentTimeMillis() - turnStartMs,
+                actionMs = actionMs,
+                totalMs = System.currentTimeMillis() - turnStartMs,
+                provider = intentRaw.engineId,
+                escalated = false,
+                initMs = totalInitMs,
+                promptMs = totalPromptMs,
+                ttftMs = totalTtftMs,
+                parseMs = totalParseMs,
+                tokensPerSec = tps,
+                usedMemMb = LatencyTracker.currentUsedMemoryMb(),
+            ),
+        )
+
+        if (!dispatchRes.needsFallbackUiLoop) {
+            if (dispatchRes.success) {
+                recordTurn(command, dispatchRes.spokenResponse)
+                recordTaskMemory(command, dispatchRes.spokenResponse)
+            }
+            val finalPhase = if (dispatchRes.success) "speaking" else "error"
+            val finalChatRole = if (dispatchRes.success) "assistant" else "error"
+            updateStatus(finalPhase, dispatchRes.spokenResponse, null)
+            emitChat(finalChatRole, dispatchRes.spokenResponse, null)
+            speakVoice(dispatchRes.spokenResponse)
+            return ExecutionOutcome(dispatchRes.spokenResponse, dispatchRes.continueConversation)
+        }
+        return null
     }
 
     /**
